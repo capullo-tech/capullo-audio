@@ -55,6 +55,7 @@ object FifoFormat {
      * the ITU-R BS.775 coefficients; other counts route ch0 to L, ch1 to R and fold the remaining
      * channels equally into both.
      */
+    @UnstableApi
     private fun stereoMatrix(inputChannelCount: Int): ChannelMixingMatrix {
         if (inputChannelCount <= CHANNEL_COUNT) {
             return ChannelMixingMatrix.createForConstantGain(inputChannelCount, CHANNEL_COUNT)
