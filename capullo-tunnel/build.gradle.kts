@@ -32,12 +32,12 @@ plugins {
 // lines through the same cliutil.LogTable, and normalizeQuickTunnelURL is the same
 // https://-prefixing, so parsePublicUrl's input is unchanged. New provisioning error
 // messages carry no https:// host, so they can't false-match PUBLIC_URL_RE either.
-val cloudflaredVersion = "2026.11.1"
+val cloudflaredVersion = "2026.11.2"
 val cloudflaredAbis = mapOf(
-    "arm64-v8a" to ("aarch64" to "56ca76fe7222c050d99dfe85e4e316632436f93798bed98d705ca42d776e14cc"),
-    "armeabi-v7a" to ("arm" to "b65e03d13e152d9c7627bea11c0adf8976cb16e0106a3a7f91a59a8f449481fd"),
-    "x86" to ("i686" to "1e4d8c559b48b4a22fe71952ea02f350d66830d467ffc0da9d474466290a8eea"),
-    "x86_64" to ("x86_64" to "07948ff99ba7e1aa9f25709c155f416a129dbad1cac5fd1035c529367d33a208"),
+    "arm64-v8a" to ("aarch64" to "46c81a58790aeca3bc432a56222259e9d1549c6039843d62a28e08779b70e6d1"),
+    "armeabi-v7a" to ("arm" to "bbe3088f27783a21f4f5a4880748d39161efd3c1d11c700eceb7aa672cef46c9"),
+    "x86" to ("i686" to "01789a308a53d673a19a1fa06a5b213ae6201140e50c13c269b3e1655ad6530a"),
+    "x86_64" to ("x86_64" to "4d1383fc3fe3e66979faf6652637088caee93dc858f988fe82b22758710c4ed0"),
 )
 
 // A typed task with a DirectoryProperty output, not a plain `tasks.register {}`: AGP 9 refuses a
