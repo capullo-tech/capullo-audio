@@ -60,13 +60,13 @@ public class AudioRouteMonitor(
         // Highest-priority connected output wins - the sink media actually plays through.
         val chosen = outputs.maxByOrNull { priority(it.type) } ?: return OutputRoute.BUILTIN
         return when {
-            isBluetooth(chosen.type) -> {
+            isBluetoothOutput(chosen.type) -> {
                 val name = chosen.productName?.toString()?.trim().orEmpty()
                 val addr = runCatching { bluetoothAddress(chosen) }.getOrDefault("")
                 val id = addr.ifBlank { name }.ifBlank { "unknown" }
                 OutputRoute("bt:$id", OutputRoute.Kind.BLUETOOTH, name.ifBlank { "Bluetooth" })
             }
-            isWired(chosen.type) ->
+            isWiredOutput(chosen.type) ->
                 OutputRoute("wired", OutputRoute.Kind.WIRED, "Wired")
             chosen.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
                 chosen.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ->
@@ -81,30 +81,32 @@ public class AudioRouteMonitor(
     private fun bluetoothAddress(device: AudioDeviceInfo): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address?.trim().orEmpty() else ""
 
     private fun priority(type: Int): Int = when {
-        isBluetooth(type) -> 3
-        isWired(type) -> 2
+        isBluetoothOutput(type) -> 3
+        isWiredOutput(type) -> 2
         type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
             type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> 1
         else -> 0
     }
+}
 
-    private fun isBluetooth(type: Int): Boolean = when (type) {
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> true
-        else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && when (type) {
-            AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_SPEAKER,
-            AudioDeviceInfo.TYPE_BLE_BROADCAST,
-            -> true
-            else -> false
-        }
-    }
-
-    private fun isWired(type: Int): Boolean = when (type) {
-        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-        AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        AudioDeviceInfo.TYPE_USB_HEADSET,
-        AudioDeviceInfo.TYPE_USB_DEVICE,
+/** A Bluetooth output that carries media: A2DP, and LE Audio from API 31. Not SCO, the link for
+ *  calls. Also read by [tech.capullo.audio.player.OutputWatcher]. */
+internal fun isBluetoothOutput(type: Int): Boolean = when (type) {
+    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> true
+    else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && when (type) {
+        AudioDeviceInfo.TYPE_BLE_HEADSET,
+        AudioDeviceInfo.TYPE_BLE_SPEAKER,
+        AudioDeviceInfo.TYPE_BLE_BROADCAST,
         -> true
         else -> false
     }
+}
+
+internal fun isWiredOutput(type: Int): Boolean = when (type) {
+    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+    AudioDeviceInfo.TYPE_USB_HEADSET,
+    AudioDeviceInfo.TYPE_USB_DEVICE,
+    -> true
+    else -> false
 }

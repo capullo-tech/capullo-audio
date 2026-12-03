@@ -1,6 +1,9 @@
 package tech.capullo.audio.calibration
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -20,6 +23,9 @@ class OrchestrationTest {
         /** Starting SW gain per client, so a scene can make audibility depend on VOLUME rather than
          *  on a capture index. Defaults to 100 %, the app's start state. */
         gains: Map<String, Int> = emptyMap(),
+        /** Every write waits for a moment before it is sent, as a write to a busy socket does. A
+         *  wait is where a cancelled run stops, so this shows what a stopped run leaves behind. */
+        private val sendWaits: Boolean = false,
     ) : CalibrationControl {
         val latency = initial.toMutableMap()
         val volumeCalls = mutableListOf<Triple<String, Boolean, Int>>() // (id, muted, percent), in order
@@ -30,10 +36,12 @@ class OrchestrationTest {
         val gain = initial.keys.associateWith { gains[it] ?: 100 }.toMutableMap()
         val muted = initial.keys.associateWith { false }.toMutableMap()
         override suspend fun sendSetLatency(clientId: String, latencyMs: Int): Int? {
+            if (sendWaits) yield()
             latency[clientId] = latencyMs
             return 1
         }
         override suspend fun sendSetVolume(clientId: String, muted: Boolean, percent: Int) {
+            if (sendWaits) yield()
             volumeCalls += Triple(clientId, muted, percent)
             gain[clientId] = percent
             this.muted[clientId] = muted
@@ -113,6 +121,8 @@ class OrchestrationTest {
          *  satisfied by code that boosted during the levels round, which is the one thing the
          *  recovery is forbidden to do. */
         val audibleAtLeastPercent: Map<String, Int> = emptyMap(),
+        /** Called at the start of every measure(), with the room as it is then. */
+        val onMeasure: (() -> Unit)? = null,
     ) : Measurer {
         /** Clients currently under their audibility threshold (or muted): silent for this capture. */
         private fun silent(): Set<String> = intrinsic.keys.filter { id ->
@@ -145,6 +155,7 @@ class OrchestrationTest {
          *  `every measurement asks for as many sources as there are audible speakers`. */
         var lastSources: Int? = null
         override suspend fun measure(peakCount: Int, sources: Int): List<Dsp.Peak>? {
+            onMeasure?.invoke()
             measureCalls++
             lastSources = sources
             val dead = (nullOnMeasureCall != null && measureCalls <= nullOnMeasureCall) ||
@@ -339,6 +350,47 @@ class OrchestrationTest {
         assertEquals(150, control.latency["a"])
         assertEquals(220, control.latency["b"])
         assertTrue(ok)
+    }
+
+    /**
+     * [CalibrationHost.stop] cancels the run: this phone's earphones went away in the middle of
+     * it. The scene is the one above, stopped in its first muted pair round, where one client is
+     * muted and the target's latency is moved for the probe.
+     */
+    @Test
+    fun `a run that is stopped in a muted pair round puts volumes and latencies back`() = runTest {
+        val control = FakeControl(mapOf("ref" to 0, "a" to 0, "b" to 0), sendWaits = true)
+        val journal = FakeJournal()
+        lateinit var run: Job
+        var stoppedWhileMuted = false
+        val measurer = SceneMeasurer(
+            control,
+            intrinsic = mapOf("ref" to 1000.0, "a" to 1150.0, "b" to 1220.0),
+            z = mapOf("ref" to 40.0, "a" to 25.0, "b" to 20.0),
+            dropOnMeasureCall = "b" to 2,
+            onMeasure = {
+                if (control.muted.values.any { it } && !stoppedWhileMuted) {
+                    stoppedWhileMuted = true
+                    run.cancel()
+                }
+            },
+        )
+        val cal = SyncCalibrator(
+            tapArm = {},
+            control = control,
+            readLatencies = { control.latency.toMap() },
+            journal = journal,
+            measurerFactory = { measurer },
+        )
+        run = launch { cal.calibrate(clients("ref" to 0, "a" to 0, "b" to 0)) }
+        run.join()
+
+        assertTrue("the scene must reach a muted pair round", stoppedWhileMuted)
+        assertTrue(run.isCancelled)
+        assertEquals("nobody stays muted", emptyList<String>(), control.muted.filterValues { it }.keys.toList())
+        assertEquals(mapOf("ref" to 100, "a" to 100, "b" to 100), control.gain)
+        assertEquals(mapOf("ref" to 0, "a" to 0, "b" to 0), control.latency)
+        assertNull("the room is back, so nothing is left to recover", journal.load())
     }
 
     @Test
