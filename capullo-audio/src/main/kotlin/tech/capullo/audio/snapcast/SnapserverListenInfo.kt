@@ -12,7 +12,7 @@ import java.net.URL
  *
  * A snapclient must dial the raw-TCP stream port, which appears nowhere on the HTTP/JSON-RPC surface.
  * A capullo broadcaster publishes its resolved ports as `listen.json` in its served doc_root (see
- * [SnapserverProcess.writeListenInfo]), reachable on its HTTP port. Its ports are one consecutive
+ * [Snapserver]), reachable on its HTTP port. Its ports are one consecutive
  * stream/tcp/http block (see [SnapserverPorts]), so the HTTP port is the last of the block: [resolve]
  * probes the typed port and the two above it, which reaches `listen.json` whether the listener typed
  * the stream, tcp, or HTTP port.

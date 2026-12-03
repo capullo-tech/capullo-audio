@@ -2,21 +2,31 @@ package tech.capullo.audio.snapcast
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import tech.capullo.audio.snapcast.SnapclientProcess.ConnectionState
-import tech.capullo.audio.snapcast.SnapclientProcess.ConnectionState.CONNECTED
-import tech.capullo.audio.snapcast.SnapclientProcess.ConnectionState.ERROR
-import tech.capullo.audio.snapcast.SnapclientProcess.ConnectionState.STARTING
+import tech.capullo.audio.snapcast.Snapclient.ConnectionState
+import tech.capullo.audio.snapcast.Snapclient.ConnectionState.CONNECTED
+import tech.capullo.audio.snapcast.Snapclient.ConnectionState.ERROR
+import tech.capullo.audio.snapcast.Snapclient.ConnectionState.STARTING
+import tech.capullo.lib_snapcast_android.ClientState
 
-/**
- * Log lines are verbatim from the phones (2026-11-24 and 11-25) with the timestamps cut, except
- * the hello timeout, whose text is the one in the fork's `client/controller.cpp`.
- */
 class SnapclientConnectionStateTest {
 
-    private fun states(vararg lines: String, from: ConnectionState = STARTING): List<ConnectionState> {
+    private sealed class Event {
+        data class State(val state: ClientState, val message: String = "") : Event()
+        data class Stats(val fill: Int) : Event()
+        data object TimeSynced : Event()
+    }
+
+    private fun states(vararg events: Event, from: ConnectionState = STARTING): List<ConnectionState> {
         var state = from
-        return lines.map { line ->
-            state = SnapclientProcess.connectionStateAfter(line, SnapclientStats.parse(line), state)
+        return events.map { ev ->
+            state = when (ev) {
+                is Event.State -> Snapclient.connectionStateAfterState(ev.state, ev.message, state)
+                is Event.Stats -> Snapclient.connectionStateAfterStats(
+                    SnapclientStats(0.0, 0.0, 0.0, 0.0, ev.fill, 88.0, 0),
+                    state,
+                )
+                Event.TimeSynced -> Snapclient.connectionStateAfterTimeSync(state)
+            }
             state
         }
     }
@@ -26,45 +36,45 @@ class SnapclientConnectionStateTest {
         assertEquals(
             listOf(STARTING, STARTING, STARTING, STARTING, CONNECTED),
             states(
-                "[Info] (Connection) Connecting to host: 192.168.16.162:34395, port: 34395, protocol: tcp",
-                "[Notice] (Connection) Connected to 192.168.16.162",
-                "[Info] (OboePlayer) Start",
-                "[Debug] (Stats) Chunk: 0\t0\t0\t0\t1\t88\t0",
-                "[Info] (Controller) diff to server [ms]: 1.54129e+09",
+                Event.State(ClientState.CONNECTING),
+                Event.State(ClientState.CONNECTED),
+                Event.State(ClientState.PLAYING, "pcm 48000:16:2"),
+                Event.Stats(fill = 1),
+                Event.TimeSynced,
             ),
         )
     }
 
     @Test
     fun `a reconnect loop on a lossy link never reads as connected`() {
-        // Tailscale path with 40% loss and 1.2 to 1.8 s round trips: the TCP connect succeeds on
-        // every turn and a moment of audio plays, then the time sync times out.
         val turn = arrayOf(
-            "[Info] (Connection) Connecting to host: 100.94.68.102:50772, port: 50772, protocol: tcp",
-            "[Notice] (Connection) Connected to 100.94.68.102",
-            "[Info] (OboePlayer) Start",
-            "[Info] (Stream) No chunks available",
-            "[Debug] (Stats) Chunk: 0\t0\t0\t0\t6\t77\t0",
-            "[Error] (Controller) Time sync request failed: Connection timed out",
-            "[Info] (Controller) Reconnecting",
-            "[Error] (Connection) Error reading message body of length 970: Operation Canceled",
-            "[Error] (Controller) Error receiving next message: system:125",
+            Event.State(ClientState.CONNECTING),
+            Event.State(ClientState.CONNECTED),
+            Event.State(ClientState.PLAYING, "pcm 48000:16:2"),
+            Event.Stats(fill = 6),
+            Event.State(ClientState.DISCONNECTED, "Connection timed out"),
         )
         val seen = states(*turn, *turn, *turn)
         assertEquals(emptyList<ConnectionState>(), seen.filter { it == CONNECTED })
-        // Still "connecting" until the first failure, then failed for good: no flapping back.
         assertEquals(listOf(STARTING, ERROR), seen.distinct())
     }
 
     @Test
-    fun `a hello that times out fails the link without a connection error line`() {
+    fun `a hello that times out fails the link`() {
         assertEquals(
-            listOf(STARTING, STARTING, ERROR),
+            listOf(STARTING, ERROR),
             states(
-                "[Notice] (Connection) Connected to 100.121.62.21",
-                "[Error] (Controller) Failed to send hello request, error: Connection timed out",
-                "[Info] (Controller) Reconnecting",
+                Event.State(ClientState.CONNECTED),
+                Event.State(ClientState.DISCONNECTED, "Connection timed out"),
             ),
+        )
+    }
+
+    @Test
+    fun `a clean intentional stop does not mark the state as error`() {
+        assertEquals(
+            listOf(CONNECTED),
+            states(Event.State(ClientState.DISCONNECTED, ""), from = CONNECTED),
         )
     }
 
@@ -73,10 +83,10 @@ class SnapclientConnectionStateTest {
         assertEquals(
             listOf(ERROR, ERROR, ERROR, CONNECTED),
             states(
-                "[Info] (Controller) Reconnecting",
-                "[Notice] (Connection) Connected to 192.168.16.162",
-                "[Debug] (Stats) Chunk: 0\t0\t0\t0\t74\t88\t0",
-                "[Info] (Controller) diff to server [ms]: 1.54129e+09",
+                Event.State(ClientState.DISCONNECTED, "Connection reset by peer"),
+                Event.State(ClientState.CONNECTED),
+                Event.Stats(fill = 74),
+                Event.TimeSynced,
                 from = CONNECTED,
             ),
         )
@@ -87,10 +97,10 @@ class SnapclientConnectionStateTest {
         assertEquals(
             listOf(STARTING, STARTING, STARTING, CONNECTED),
             states(
-                "[Notice] (Connection) Connected to calm-river-1234.trycloudflare.com",
-                "[Debug] (Stats) Chunk: 0\t0\t0\t0\t192\t86\t0",
-                "[Debug] (Stats) Chunk: 0\t0\t0\t0\t452\t86\t0",
-                "[Debug] (Stats) Chunk: 0\t0\t0\t0\t500\t86\t0",
+                Event.State(ClientState.CONNECTED),
+                Event.Stats(fill = 192),
+                Event.Stats(fill = 452),
+                Event.Stats(fill = 500),
             ),
         )
     }

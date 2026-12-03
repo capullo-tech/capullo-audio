@@ -20,7 +20,7 @@ import kotlin.random.Random
  * from their HTTP port.
  *
  * Use [free] so multiple capullo apps (and stock Snapcast) coexist on one device with zero
- * configuration; consumers read the resolved ports back off [SnapserverProcess.ports] to wire NSD /
+ * configuration; consumers read the resolved ports back off [Snapserver.ports] to wire NSD /
  * the listen-in URL / the local snapclient / the control client. [Fixed] keeps the legacy
  * 1604/1605/1680 for a deterministic setup.
  */

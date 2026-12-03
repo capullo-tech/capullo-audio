@@ -29,10 +29,10 @@ import kotlinx.coroutines.launch
  * ## Reference PCM
  *
  * The calibration correlates a room recording against the exact PCM being played, and there are two
- * ways to hold that PCM: a BROADCASTER mirrors the buffers already going into its snapserver FIFO,
- * a CLIENT starts a silent second snapclient because its own hands PCM straight to oboe with
- * nothing to tap. [ReferenceSource] is that choice, and it is the app's to make because only the
- * app knows which role it is in.
+ * ways to hold that PCM: a BROADCASTER mirrors the buffers going into its [tech.capullo.audio.player.SnapcastPcmSink],
+ * and a CLIENT arms the wait-free native PCM tap on its [tech.capullo.audio.snapcast.Snapclient]
+ * ([tech.capullo.audio.snapcast.Snapclient.setPcmTap]). [ReferenceSource] is that choice, and it is
+ * the app's to make because only the app knows which role it is in.
  */
 class CalibrationHost(
     private val context: Context,

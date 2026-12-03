@@ -14,7 +14,7 @@ class SnapserverNsdRegistrar(context: Context) {
 
     /**
      * Advertise the running Snapserver over NSD. Pass the server's resolved ports
-     * ([SnapserverProcess.ports]) so discovery carries the real ports when they are auto-assigned;
+     * ([Snapserver.ports]) so discovery carries the real ports when they are auto-assigned;
      * the defaults keep the legacy fixed ports for callers that have not opted into free ports.
      */
     fun start(

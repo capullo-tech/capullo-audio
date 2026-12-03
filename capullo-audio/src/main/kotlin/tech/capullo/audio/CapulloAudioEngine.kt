@@ -9,21 +9,17 @@ import tech.capullo.audio.contracts.MediaSourceProvider
 import tech.capullo.audio.contracts.NowPlayingSource
 import tech.capullo.audio.contracts.PlaybackController
 import tech.capullo.audio.player.ExoMediaPlayback
-import tech.capullo.audio.snapcast.SnapcontrolPlugin
-import tech.capullo.audio.snapcast.SnapserverProcess
+import tech.capullo.audio.snapcast.SnapcastStreamControl
+import tech.capullo.audio.snapcast.Snapserver
 
 /**
  * The delivery engine's reusable core: consumes a [MediaSourceProvider] through the
  * [QueuePlaybackLoop] (`idAt → mediaRequestFor → play → onQueueAdvanced`), decodes the resolved item
- * through ExoPlayer, tees the PCM into the snapserver FIFO, and publishes now-playing + transport to
- * the Snapcast control plugin. This owns the *player*; the app's `MediaSessionService` owns the
- * Android Service shell, notifications, and app-specific watchdog/UI (the app/engine boundary).
+ * through ExoPlayer, tees the PCM into the in-process [Snapserver], and publishes now-playing +
+ * transport via [SnapcastStreamControl]. This owns the *player*; the app's `MediaSessionService`
+ * owns the Android Service shell, notifications, and app-specific watchdog/UI.
  *
- * Broadcasting flow:  source → ExoPlayer(FifoRenderersFactory) → FIFO → SnapserverProcess → LAN.
- *
- * Not yet wired here (TODO):
- *  - **snapclient** local playback + listen-in mode (SnapclientProcess) and channel switching.
- *  - app-owned concerns stay in the Service: buffering timeout, station-error fallback, notifications.
+ * Broadcasting flow:  source → ExoPlayer(SnapcastRenderersFactory) → SnapcastPcmSink → Snapserver → LAN.
  *
  * @param streamName the Snapcast stream identity broadcast to web players and snapclients - each app
  *   supplies its own (e.g. "QuantumCast", "Telecloud") so instances stay distinguishable on a LAN.
@@ -35,42 +31,30 @@ public class CapulloAudioEngine(
     private val nowPlaying: NowPlayingSource,
     private val controller: PlaybackController,
     private val scope: CoroutineScope,
-    private val streamName: String = SnapserverProcess.DEFAULT_STREAM_NAME,
+    private val streamName: String = Snapserver.DEFAULT_STREAM_NAME,
 ) {
-    private var snapserver: SnapserverProcess? = null
+    private var snapserver: Snapserver? = null
     private var playback: ExoMediaPlayback? = null
     private var loop: QueuePlaybackLoop? = null
-    private var plugin: SnapcontrolPlugin? = null
+    private var streamControl: SnapcastStreamControl? = null
 
-    /** Bring up snapserver (creates the FIFO), the playback loop, the control plugin, and metadata
-     *  forwarding. Call before [play]/[playQueue]. */
-    public fun startBroadcast(parentJob: Job) {
-        // Per-app abstract control-socket name (avoids the device-global "snapcontrol" collision when
-        // two capullo apps broadcast at once). Feed the SAME value into the plugin below.
-        val server = SnapserverProcess(
-            context,
-            streamName,
-            controlSocketName = SnapserverProcess.controlSocketName(context),
-        ).also { snapserver = it }
-        scope.launch { server.start() }
-
-        // The FIFO exists as soon as SnapserverProcess is constructed (mkfifo in its init).
-        val mediaPlayback = ExoMediaPlayback(context, server.pipeFilepath).also { playback = it }
+    /** Bring up the in-process snapserver, playback loop, stream control, and metadata forwarding.
+     *  Call before [play]/[playQueue]. */
+    public fun startBroadcast(@Suppress("UNUSED_PARAMETER") parentJob: Job? = null) {
+        val server = Snapserver(context, streamName).also { snapserver = it }
+        val mediaPlayback = ExoMediaPlayback(context, server).also { playback = it }
         val playbackLoop = QueuePlaybackLoop(source, nowPlaying, mediaPlayback, scope)
             .also { loop = it }
 
-        // The plugin reads the OVERLAID flow (source metadata + the engine's real clock), both in its
-        // constructor and on every GetProperties - so both wiring points must be the overlaid flow.
-        val p = SnapcontrolPlugin(
+        // The control reads the OVERLAID flow (source metadata + the engine's real clock).
+        val control = SnapcastStreamControl(
             playbackLoop.nowPlaying,
             controller,
-            parentJob,
-            socketName = server.controlSocketName,
-        ).also { plugin = it }
-        p.start()
+        ).also { streamControl = it }
+        server.start(control)
 
         // Push every overlaid now-playing change out to web players / snapclients…
-        scope.launch { playbackLoop.nowPlaying.collect { plugin?.notifyPropertiesChanged() } }
+        scope.launch { playbackLoop.nowPlaying.collect { streamControl?.notifyPropertiesChanged() } }
         // …and keep the overlay fed by the source's own metadata emissions (new title/art post-fetch).
         scope.launch { nowPlaying.nowPlaying.collect { playbackLoop.republish() } }
     }
@@ -91,8 +75,9 @@ public class CapulloAudioEngine(
         playback?.release()
         playback = null
         loop = null
-        plugin?.stop()
-        plugin = null
-        snapserver = null // process teardown handled by its own lifecycle
+        streamControl?.stop()
+        streamControl = null
+        snapserver?.stop()
+        snapserver = null
     }
 }

@@ -1,8 +1,8 @@
 # capullo-audio
 
 The **delivery engine** of the [Capullo Audio Platform](https://github.com/capullo-tech).
-An Android library that decodes whatever a source resolves through ExoPlayer, tees the PCM into a
-Snapcast FIFO, and broadcasts time-synced audio on the LAN with a bundled web player.
+An Android library that decodes whatever a source resolves through ExoPlayer, tees the PCM into an
+in-process Snapcast server, and broadcasts time-synced audio on the LAN with a bundled web player.
 
 Namespace `tech.capullo.audio` · Gradle 9.6.1 · Kotlin 2.3.10 · AGP 9.1.0 · Media3 1.9.0.
 
@@ -12,8 +12,8 @@ Where this sits: see [Platform shape](https://github.com/capullo-tech/capullo-au
 
 | Package | Contents |
 |---|---|
-| `player` | `FifoAudioBufferSink` + `FifoRenderersFactory` - the ExoPlayer tee → 44100/16/2 FIFO chain |
-| `snapcast` | `SnapserverProcess`, `SnapclientProcess`, `SnapcontrolPlugin`, JSON-RPC, discovery, NSD |
+| `player` | `SnapcastPcmFormat`, `SnapcastPcmSink`, `SnapcastRenderersFactory` - the ExoPlayer tee → 48000/16/2 in-process PCM chain |
+| `snapcast` | `Snapserver`, `Snapclient`, `SnapcastStreamControl`, JSON-RPC, discovery, NSD |
 | (root) | `CapulloAudioEngine` - the public facade wiring source → player → snapserver → control plugin |
 | `assets/webui` | the bundled Snapcast web player (`index.html`) |
 
@@ -32,11 +32,11 @@ Where this sits: see [Platform shape](https://github.com/capullo-tech/capullo-au
    reads the audio pipe, so a full-size image in `artData` stalls the broadcast at every track change.
    Hand the art bytes to `SnapcastArtwork.publish()`: it writes them into the snapserver doc_root
    (served as `/art/<hash>.<ext>`) and returns that path plus a ≤96 px JPEG thumbnail. Put the path in
-   `extras["artUrl"]` and the thumbnail in `NowPlaying.artworkBase64`. `SnapcontrolMetadataMapper`
+   `extras["artUrl"]` and the thumbnail in `NowPlaying.artworkBase64`. `SnapcastMetadataMapper`
    embeds `artworkBase64` as `artData` only up to `MAX_ART_DATA_CHARS` (16 KiB) and labels it from its
    bytes; anything larger is dropped. Listen-in clients fetch the full image with `SnapcastRemoteArt`.
-2. **`SnapserverProcess.STREAM_NAME` is hardcoded `"name=QuantumCast"`** - parameterize per app
-   before Telecloud consumes the engine.
+2. **`Snapserver.streamName`** defaults to `"Capullo"` - pass each app's own name (e.g. `"QuantumCast"`,
+   `"Telecloud"`, `"CapulloTube"`) so multiple instances stay distinguishable on a LAN.
 3. `CapulloAudioEngine` covers the broadcast core. Still to wire (see its KDoc): prefetch feedback
    (`onQueueAdvanced`), snapclient/listen-in mode, and app-owned Service concerns (notifications,
    watchdog, buffering UI).
