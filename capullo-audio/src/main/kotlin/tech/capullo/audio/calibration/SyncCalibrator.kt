@@ -1,6 +1,7 @@
 package tech.capullo.audio.calibration
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -256,6 +257,7 @@ class SyncCalibrator(
         }
         tapArm(ring)
         var result = false
+        var cancelled = false
         try {
             // Let the ring cover more than one full capture before the first measurement.
             progress("priming reference ring (${RING_PRIME_MS / 1000}s)…")
@@ -265,34 +267,72 @@ class SyncCalibrator(
             } else {
                 calibrateMutedPairs(measurer, clients)
             }
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
         } finally {
             tapArm(null)
-            // Balance the volumes LAST, and here rather than inside a strategy: this is the one
-            // point where every transient write the run made — the muted others, the detectability
-            // boosts — has already been restored by its own finally, so the levels being acted on
-            // and the gains being written both describe the room the listener is left with. It runs
-            // before the journal is cleared so a process death mid-balance is still recoverable.
-            balanceVolumes(clients)
-            journal?.clear()
-            // Run-level read-back: retry the final write of EVERY mutated client (batch,
-            // pair, and every restore) and fail any that stay wrong. A silent failed
-            // restore — client left at latency−probe while we report "restored" — is worse
-            // than a failed commit, and only this run-level pass covers the pair path.
-            val stillBad = reconcile(intended)
-            if (stillBad.isNotEmpty()) {
-                val referenceId = clients.first().id
-                if (referenceId in stillBad) Log.e(TAG, "reference latency read-back failed")
-                val badTargets = stillBad.filterNot { it == referenceId }
-                if (badTargets.isNotEmpty()) {
-                    result = false
-                    val prev = (_state.value as? State.Done)?.summary
-                        ?: (_state.value as? State.Failed)?.reason ?: ""
-                    _state.value = State.Failed("read-back FAILED for $badTargets; $prev")
+            if (cancelled) {
+                putBackCancelledRun(clients)
+            } else {
+                // Balance the volumes LAST, and here rather than inside a strategy: this is the
+                // one point where every transient write the run made — the muted others, the
+                // detectability boosts — has already been restored by its own finally, so the
+                // levels being acted on and the gains being written both describe the room the
+                // listener is left with. It runs before the journal is cleared so a process death
+                // mid-balance is still recoverable.
+                balanceVolumes(clients)
+                journal?.clear()
+                // Run-level read-back: retry the final write of EVERY mutated client (batch,
+                // pair, and every restore) and fail any that stay wrong. A silent failed
+                // restore — client left at latency−probe while we report "restored" — is worse
+                // than a failed commit, and only this run-level pass covers the pair path.
+                val stillBad = reconcile(intended)
+                if (stillBad.isNotEmpty()) {
+                    val referenceId = clients.first().id
+                    if (referenceId in stillBad) Log.e(TAG, "reference latency read-back failed")
+                    val badTargets = stillBad.filterNot { it == referenceId }
+                    if (badTargets.isNotEmpty()) {
+                        result = false
+                        val prev = (_state.value as? State.Done)?.summary
+                            ?: (_state.value as? State.Failed)?.reason ?: ""
+                        _state.value = State.Failed("read-back FAILED for $badTargets; $prev")
+                    }
                 }
+                if (_state.value is State.Running) _state.value = State.Failed("aborted")
             }
-            if (_state.value is State.Running) _state.value = State.Failed("aborted")
         }
         return result
+    }
+
+    /**
+     * Puts the room back after a run that was cancelled: [CalibrationHost.stop], or the host's
+     * scope ended.
+     *
+     * The `finally` blocks of the rounds cannot be relied on for this. A cancelled coroutine
+     * throws at the first write that has to wait, so a restore of several writes can end after
+     * none of them (`OrchestrationTest`, "a run that is stopped in a muted pair round": one
+     * client stayed muted), and a probe latency is put back by the statement that follows the
+     * probe, not by a `finally`. Until 2026-12 a cancelled run also went through
+     * `balanceVolumes`, whose writes are NonCancellable, and then cleared the journal, so that
+     * the next start had nothing to recover from.
+     *
+     * So this writes the pre-run latency, volume and mute of every client of the run: the blind
+     * restore of [recover] after a process death, for the reasons given there, and before the
+     * journal is cleared. A latency that the run had already committed goes back too: a run that
+     * was stopped changes nothing. NonCancellable, because half a restore is worse than either
+     * end. Proven in the unit test only; not run on hardware.
+     */
+    private suspend fun putBackCancelledRun(clients: List<CalClient>) = withContext(NonCancellable) {
+        Log.w(TAG, "run cancelled: ${clients.size} client(s) go back to their pre-run state")
+        clients.forEach {
+            control.sendSetLatency(it.id, it.latencyMs)
+            control.sendSetVolume(it.id, muted = it.muted, percent = it.volumePercent)
+        }
+        // An OS-volume boost would end with its lease; ending it now is one publish.
+        publishOsBoost?.invoke(emptyMap(), 0)
+        journal?.clear()
+        _state.value = State.Failed("stopped; latencies and volumes are as before the run")
     }
 
     // ---- v1 strategy: sequential pair rounds, others muted -------------------------

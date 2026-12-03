@@ -52,7 +52,7 @@ fun WebPlayerToggles(
 }
 
 @Composable
-private fun ToggleRow(
+internal fun ToggleRow(
     label: String,
     description: String,
     checked: Boolean,

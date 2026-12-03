@@ -95,6 +95,25 @@ class CalibrationHost(
     /** True while a run is in progress; a second [start] is ignored rather than queued. */
     val isRunning: Boolean get() = job?.isActive == true
 
+    /** Why [stop] ended the run in progress; null for a run that nobody stopped. */
+    @Volatile private var stopReason: String? = null
+
+    /**
+     * Stops the run in progress and publishes [reason] as its failure, in words the user can act
+     * on. No-op without a run.
+     *
+     * For an event that makes the measurement worthless while it runs: this phone's earphones or
+     * speaker disconnect, and this phone is the reference speaker. The run is cancelled, so what
+     * it wrote is put back by the calibrator's own `finally` blocks, and [state] shows the last
+     * step until they are through and then [reason].
+     */
+    fun stop(reason: String) {
+        val running = job?.takeIf { it.isActive } ?: return
+        Log.w(TAG, "calibrate stopped: $reason")
+        stopReason = reason
+        running.cancel()
+    }
+
     /**
      * Publish a refusal the HOST decided on, so app-level guards share one state flow with the
      * run itself.
@@ -167,6 +186,7 @@ class CalibrationHost(
             volumeUndo = volumeUndo,
             publishOsBoost = publishOsBoost,
         )
+        stopReason = null
         job = scope.launch {
             val mirror = launch { calibrator.state.collect { _state.value = it } }
             val trackLog = nowPlaying?.let { now ->
@@ -196,6 +216,7 @@ class CalibrationHost(
                 disarm = null
                 mirror.cancel()
                 trackLog?.cancel()
+                stopReason?.let { _state.value = SyncCalibrator.State.Failed(it) }
             }
         }
     }
