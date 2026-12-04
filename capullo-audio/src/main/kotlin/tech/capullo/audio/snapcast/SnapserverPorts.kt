@@ -1,6 +1,7 @@
 package tech.capullo.audio.snapcast
 
 import android.util.Log
+import java.io.Closeable
 import java.net.ServerSocket
 import kotlin.random.Random
 
@@ -46,11 +47,14 @@ data class SnapserverPorts(
          * collision would leave the broadcast silently dead. Pre-flight: bind all three, then
          * close them before Snapserver binds them a beat later (a negligible TOCTOU window).
          */
-        fun fixedIfFree(base: Int): SnapserverPorts? {
-            val opened = mutableListOf<ServerSocket>()
+        fun fixedIfFree(base: Int): SnapserverPorts? = fixedIfFree(base) { ServerSocket(it) }
+
+        /** [fixedIfFree] with an injectable bind, so tests need no free ports on the machine. */
+        internal fun fixedIfFree(base: Int, bind: (Int) -> Closeable): SnapserverPorts? {
+            val opened = mutableListOf<Closeable>()
             return try {
-                for (p in intArrayOf(base, base + 1, base + 2)) opened += ServerSocket(p)
-                SnapserverPorts(streamPort = base, tcpPort = base + 1, httpPort = base + 2)
+                for (p in intArrayOf(base, base + 1, base + 2)) opened += bind(p)
+                fixed(base)
             } catch (e: Exception) {
                 null
             } finally {
@@ -66,11 +70,15 @@ data class SnapserverPorts(
          * space) does it fall back to three OS-assigned ports, which breaks the block invariant: a
          * listener then needs the HTTP port itself to resolve the others.
          */
-        fun free(): SnapserverPorts = free { Random.nextInt(BLOCK_BASE_FIRST, BLOCK_BASE_LAST + 1) }
+        fun free(): SnapserverPorts = free(::randomBase) { fixedIfFree(it) }
 
-        /** [free] with an injectable base source, so tests can drive the retry and fallback paths. */
-        internal fun free(nextBase: () -> Int): SnapserverPorts {
-            repeat(BLOCK_ATTEMPTS) { fixedIfFree(nextBase())?.let { return it } }
+        /** A block base inside the ephemeral range, leaving room for base+2. */
+        internal fun randomBase(): Int = Random.nextInt(BLOCK_BASE_FIRST, BLOCK_BASE_LAST + 1)
+
+        /** [free] with an injectable base source and pre-flight, so tests can drive the retry and
+         *  fallback paths without depending on which ports the machine has free. */
+        internal fun free(nextBase: () -> Int, preflight: (Int) -> SnapserverPorts?): SnapserverPorts {
+            repeat(BLOCK_ATTEMPTS) { preflight(nextBase())?.let { return it } }
             Log.w(TAG, "no free consecutive port block in $BLOCK_ATTEMPTS draws; using OS-assigned ports")
             return osAssigned()
         }
