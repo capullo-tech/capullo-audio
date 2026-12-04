@@ -7,34 +7,33 @@ import androidx.media3.common.util.Util
 import com.google.common.collect.ImmutableList
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import tech.capullo.audio.snapcast.SnapserverProcess
+import tech.capullo.audio.snapcast.Snapserver
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-class FifoFormatTest {
+class SnapcastPcmFormatTest {
 
     private fun pcm16(rate: Int, channels: Int) = AudioProcessor.AudioFormat(rate, channels, C.ENCODING_PCM_16BIT)
 
     /** The stage as DefaultAudioSink runs it: inactive processors pass their input format on. */
-    private fun stagePipeline(input: AudioProcessor.AudioFormat) = AudioProcessingPipeline(ImmutableList.copyOf(FifoFormat.stage())).apply {
+    private fun stagePipeline(input: AudioProcessor.AudioFormat) = AudioProcessingPipeline(ImmutableList.copyOf(SnapcastPcmFormat.stage())).apply {
         configure(input)
         flush(AudioProcessor.StreamMetadata.DEFAULT)
     }
 
     @Test
-    fun `every supported input leaves the stage in the FIFO format`() {
-        val fifo = pcm16(FifoFormat.SAMPLE_RATE_HZ, FifoFormat.CHANNEL_COUNT)
+    fun `every supported input leaves the stage in the Snapcast PCM format`() {
+        val target = pcm16(SnapcastPcmFormat.SAMPLE_RATE_HZ, SnapcastPcmFormat.CHANNEL_COUNT)
         for (rate in listOf(44_100, 48_000, 96_000, 192_000)) {
             for (channels in 1..8) {
-                assertEquals("$rate Hz $channels ch", fifo, stagePipeline(pcm16(rate, channels)).outputAudioFormat)
+                assertEquals("$rate Hz $channels ch", target, stagePipeline(pcm16(rate, channels)).outputAudioFormat)
             }
         }
     }
 
     @Test
-    fun `snapserver reads the FIFO in the format the stage writes`() {
-        val (rate, bits, channels) = SnapserverProcess.SAMPLE_FORMAT
-            .removePrefix("sampleformat=")
+    fun `snapserver reads the JNI stream in the format the stage writes`() {
+        val (rate, bits, channels) = Snapserver.SAMPLE_FORMAT
             .split(":")
             .map { it.toInt() }
         val written = stagePipeline(pcm16(44_100, 1)).outputAudioFormat

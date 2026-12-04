@@ -39,7 +39,7 @@ import kotlin.math.roundToInt
  */
 class SyncCalibrator(
     /** Arms/disarms the reference tap on the CURRENT broadcast sink. Must survive an
-     *  engine restart mid-run (a new FifoAudioBufferSink must inherit the armed ring),
+     *  engine restart mid-run (a new SnapcastPcmSink must inherit the armed ring),
      *  so the host owns the wiring rather than this class holding a sink reference. */
     private val tapArm: (ReferencePcmRing?) -> Unit,
     /** Required in production (feeds the default measurer); null only when a test injects a

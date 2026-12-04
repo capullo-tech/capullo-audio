@@ -6,18 +6,18 @@ import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.util.UnstableApi
 
 /**
- * The PCM format of the Snapserver FIFO, and the processor stage that converts any decoded input
- * into it: 48000 Hz / 16-bit / stereo.
+ * The PCM format of the in-process Snapserver JNI stream, and the processor stage that converts any
+ * decoded input into it: 48000 Hz / 16-bit / stereo.
  *
- * This is the only definition of that format. [tech.capullo.audio.snapcast.SnapserverProcess]
- * declares the FIFO with [SNAPCAST_SAMPLE_FORMAT], and every player that feeds the FIFO starts its
- * sink chain with [stage], so snapserver reads exactly what the players write. A mismatch plays at
- * the wrong pitch and drives snapserver into a resync storm.
+ * This is the only definition of that format. [tech.capullo.audio.snapcast.Snapserver] declares its
+ * JNI stream with [SNAPCAST_SAMPLE_FORMAT], and every player that feeds [SnapcastPcmSink] starts
+ * its sink chain with [stage], so snapserver reads exactly what the players write. A mismatch plays
+ * at the wrong pitch and drives snapserver into a resync storm.
  */
-object FifoFormat {
+object SnapcastPcmFormat {
     /**
      * 48000, not 44100: 48 kHz sources (hi-res FLAC, Opus) pass through without a resample, and
-     * 44.1 kHz sources take one clean upsample. The 48->44.1 downsample a 44.1 kHz FIFO forced on
+     * 44.1 kHz sources take one clean upsample. The 48->44.1 downsample a 44.1 kHz stream forced on
      * 48 kHz sources drove snapserver into a resync storm (audible stutter).
      */
     const val SAMPLE_RATE_HZ = 48_000
@@ -25,7 +25,7 @@ object FifoFormat {
     const val BITS_PER_SAMPLE = 16
     const val BYTES_PER_FRAME = CHANNEL_COUNT * BITS_PER_SAMPLE / 8
 
-    /** The format in Snapcast's `rate:bits:channels` notation, as `sampleformat=` takes it. */
+    /** The format in Snapcast's `rate:bits:channels` notation, as `JniPcmStreamConfig` takes it. */
     const val SNAPCAST_SAMPLE_FORMAT = "$SAMPLE_RATE_HZ:$BITS_PER_SAMPLE:$CHANNEL_COUNT"
 
     /** The FFmpeg decoders emit multichannel FLAC etc. at their native channel count. */
@@ -35,8 +35,8 @@ object FifoFormat {
      * New processors (they hold state: one call per sink) that turn 16-bit PCM of 1 to 8 channels
      * at any rate into [SAMPLE_RATE_HZ] / [CHANNEL_COUNT]: a stereo mixer, [HiResDecimator], then
      * [FixedRateResampler]. Spread it at the head of a `DefaultAudioSink` chain built with
-     * `setEnableFloatOutput(false)`; whatever follows it (balance, gain, the FIFO tee) receives the
-     * FIFO format.
+     * `setEnableFloatOutput(false)`; whatever follows it (balance, gain, the PCM tee) receives this
+     * format.
      */
     @UnstableApi
     fun stage(): Array<AudioProcessor> = arrayOf(

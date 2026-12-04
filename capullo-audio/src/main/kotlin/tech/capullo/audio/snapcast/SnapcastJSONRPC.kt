@@ -227,7 +227,7 @@ data class StreamMetadata(
     /**
      * Calibration detectability-boost LEASE, `"<clientId>:<osPercent>:<expiryEpochMs>"`, rides the
      * metadata channel because that is the one server→all-clients broadcast QuantumCast already has
-     * (`SnapcontrolMetadataMapper` copies `NowPlaying.extras` verbatim, and snapserver rebroadcasts
+     * (`SnapcastMetadataMapper` copies `NowPlaying.extras` verbatim, and snapserver rebroadcasts
      * the properties to every control connection). Each client self-filters by id and ignores a
      * lease addressed elsewhere; a client with no OS volume to give (web) ignores it entirely.
      *

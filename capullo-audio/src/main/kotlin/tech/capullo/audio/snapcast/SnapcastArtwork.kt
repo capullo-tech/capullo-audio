@@ -37,7 +37,7 @@ data class SnapcastArt(
  * server serves it, the web player loads it same-origin (so through the public tunnel too) and
  * listen-in clients fetch it from `http://<host>:<httpPort><path>` ([SnapcastRemoteArt]). The push
  * carries only that path (`artUrl`) plus a thumbnail of at most [THUMBNAIL_PX] px for clients that
- * read nothing but embedded art. [SnapcontrolMetadataMapper] enforces the size limit on `artData`
+ * read nothing but embedded art. [SnapcastMetadataMapper] enforces the size limit on `artData`
  * independently, so an app that hands it anything bigger loses the embed rather than stalling.
  *
  * One instance per app process, from [get]: it remembers which files are current (see [ArtFileStore]).
@@ -46,7 +46,7 @@ data class SnapcastArt(
  */
 class SnapcastArtwork private constructor(context: Context) {
 
-    private val store = ArtFileStore(File(SnapserverProcess.docRoot(context), ART_DIR), "/$ART_DIR/")
+    private val store = ArtFileStore(File(Snapserver.docRoot(context), ART_DIR), "/$ART_DIR/")
 
     /**
      * Stores [bytes] for snapserver to serve and builds the thumbnail. Runs on [Dispatchers.IO]
@@ -80,7 +80,7 @@ class SnapcastArtwork private constructor(context: Context) {
         private val JPEG_QUALITIES = intArrayOf(80, 60, 40)
 
         /**
-         * A JPEG of at most [THUMBNAIL_PX] px, base64, within [SnapcontrolMetadataMapper.MAX_ART_DATA_CHARS]
+         * A JPEG of at most [THUMBNAIL_PX] px, base64, within [SnapcastMetadataMapper.MAX_ART_DATA_CHARS]
          * (lower qualities are tried if a busy image overshoots). Null when the image can't be decoded
          * or memory runs out: the push then simply has no `artData`, never a crash.
          */
@@ -108,7 +108,7 @@ class SnapcastArtwork private constructor(context: Context) {
                     buf.reset()
                     out.compress(Bitmap.CompressFormat.JPEG, quality, buf)
                     val b64 = Base64.encodeToString(buf.toByteArray(), Base64.NO_WRAP)
-                    if (b64.length <= SnapcontrolMetadataMapper.MAX_ART_DATA_CHARS) return b64
+                    if (b64.length <= SnapcastMetadataMapper.MAX_ART_DATA_CHARS) return b64
                 }
                 return null
             } catch (e: Exception) {

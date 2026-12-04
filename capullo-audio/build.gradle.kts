@@ -48,7 +48,7 @@ dependencies {
     api(pins.capullo.audio.contracts)
 
     // Media3 delivery pipeline. exoplayer + common are `api`: the public surface exposes their types
-    // (CapulloAudioEngine is @UnstableApi, toMediaItem() returns MediaItem, FifoRenderersFactory :
+    // (CapulloAudioEngine is @UnstableApi, toMediaItem() returns MediaItem, SnapcastRenderersFactory :
     // DefaultRenderersFactory).
     api(libs.media3.exoplayer)
     api(libs.media3.common)
@@ -56,19 +56,19 @@ dependencies {
     implementation(libs.media3.datasource)
 
     // FFmpeg software audio decoders (prebuilt native AAR) for codec parity with QuantumCast - mp3/aac/vorbis/
-    // opus/flac fallback when the device MediaCodec lacks a codec (FifoRenderersFactory sets
+    // opus/flac fallback when the device MediaCodec lacks a codec (SnapcastRenderersFactory sets
     // EXTENSION_RENDERER_MODE_ON). Runtime-only: DefaultRenderersFactory loads FfmpegAudioRenderer
     // reflectively off the classpath - never referenced at compile time. `implementation` on this
     // library still propagates the .so transitively into the consuming app for packaging.
     implementation(pins.lib.media3.ffmpeg.android)
 
-    // Snapcast native binaries (libsnapserver.so / libsnapclient.so / libsnapcontrol.so).
+    // In-process Snapcast JNI library (libsnapcast_jni.so).
     implementation(pins.lib.snapcast.android)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
 
-    // JSON-RPC (SnapcontrolPlugin/JSONRPC) + the remote-control websocket client (SnapcastControlClient).
+    // JSON-RPC (SnapcastStreamControl/JSONRPC) + the remote-control websocket client (SnapcastControlClient).
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.okhttp)

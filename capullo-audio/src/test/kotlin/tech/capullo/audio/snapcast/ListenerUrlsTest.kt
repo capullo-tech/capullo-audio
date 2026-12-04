@@ -26,14 +26,14 @@ class ListenerUrlsTest {
         for (host in listOf("fd7a:115c::1", "[fd7a:115c::1]")) {
             assertEquals("ws://[fd7a:115c::1]:41234/jsonrpc", SnapcastControlClient.jsonRpcUrl(host, 41234, secure = false))
             assertEquals("http://[fd7a:115c::1]:41234/listen.json", SnapserverListenInfo.listenJsonUrl(host, 41234))
-            assertEquals("tcp://[fd7a:115c::1]:41232", SnapclientProcess.serverUri("tcp", host, 41232))
+            assertEquals("tcp://[fd7a:115c::1]:41232", Snapclient.serverUri("tcp", host, 41232))
         }
     }
 
     @Test
     fun `IPv4 hosts and names are left as they are`() {
         assertEquals("http://192.168.1.20:41234/listen.json", SnapserverListenInfo.listenJsonUrl("192.168.1.20", 41234))
-        assertEquals("tcp://192.168.1.20:41232", SnapclientProcess.serverUri("tcp", "192.168.1.20", 41232))
-        assertEquals("wss://quiet-river.trycloudflare.com:443", SnapclientProcess.serverUri("wss", "quiet-river.trycloudflare.com", 443))
+        assertEquals("tcp://192.168.1.20:41232", Snapclient.serverUri("tcp", "192.168.1.20", 41232))
+        assertEquals("wss://quiet-river.trycloudflare.com:443", Snapclient.serverUri("wss", "quiet-river.trycloudflare.com", 443))
     }
 }
