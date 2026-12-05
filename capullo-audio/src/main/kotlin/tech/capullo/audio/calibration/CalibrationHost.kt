@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import tech.capullo.audio.snapcast.isLocalClientId
 
 /**
  * Everything an app must assemble to offer the mic calibration, assembled once.
@@ -155,7 +156,7 @@ class CalibrationHost(
         val connected = connectedClients()
         // The reference is THIS DEVICE: its sink is the one co-located with the microphone, so its
         // arrival is the fixed point everything else is measured against.
-        val self = connected.firstOrNull { it.id == localId || it.id.contains(localId) }
+        val self = connected.firstOrNull { isLocalClientId(it.id, localId) }
             ?: return fail("local snapclient not connected")
         val ordered = listOf(self) + connected.filter { it.id != self.id }
         if (ordered.size < 2) return fail("need a second connected client to calibrate against")
