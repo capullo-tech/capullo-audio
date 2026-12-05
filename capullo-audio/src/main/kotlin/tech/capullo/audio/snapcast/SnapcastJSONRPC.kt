@@ -88,14 +88,20 @@ data class StreamProperties(
 @Serializable
 data class StreamUri(val fragment: String, val host: String, val path: String, val query: StreamQuery, val raw: String, val scheme: String)
 
+/**
+ * The query of a stream's source address. Its keys depend on the kind of source: a pipe has
+ * `dryout_ms` and `mode`, the in-process source (`jni://`) has neither and adds
+ * `idle_threshold`. Nothing reads these values, so no key is required: a required key that a
+ * source does not send fails the whole `Server.GetStatus` reply, and the client list stays empty.
+ */
 @Serializable
 data class StreamQuery(
-    @SerialName("chunk_ms") val chunkMs: String,
-    val codec: String,
-    @SerialName("dryout_ms") val dryoutMs: String,
-    val mode: String,
-    val name: String,
-    val sampleformat: String,
+    @SerialName("chunk_ms") val chunkMs: String = "",
+    val codec: String = "",
+    @SerialName("dryout_ms") val dryoutMs: String = "",
+    val mode: String = "",
+    val name: String = "",
+    val sampleformat: String = "",
 )
 
 @OptIn(ExperimentalSerializationApi::class)

@@ -86,6 +86,36 @@ class SnapcastJSONRPCResponseTest {
         assertEquals("default", response.result.server.streams.single().id)
     }
 
+    /**
+     * The stream address is the one the in-process snapserver of lib-snapcast-android v0.35.0
+     * reported on a phone (2026-12-05): no `dryout_ms`, no `mode`. While both were required the
+     * reply did not decode and the apps showed no client at all.
+     */
+    @Test
+    fun `GetStatus reply of the in-process server keeps its clients`() {
+        val host = """{"arch":"arm64-v8a","ip":"","mac":"","name":"phone","os":"Android 15"}"""
+        val query = """{"chunk_ms":"20","codec":"pcm","idle_threshold":"10000","name":"CapulloTube","sampleformat":"48000:16:2"}"""
+        val client = """
+            {"config":{"instance":1,"latency":150,"name":"","volume":{"muted":false,"percent":100}},
+            "connected":true,"host":$host,"id":"02:00:00:aa","lastSeen":{"sec":1,"usec":2},
+            "snapclient":{"name":"Snapclient","protocolVersion":2,"version":"0.34.0"}}
+        """.trimIndent()
+        val raw = """
+            {"id":3,"jsonrpc":"2.0","result":{"server":{
+                "groups":[{"clients":[$client],"id":"g","muted":false,"name":"","stream_id":"CapulloTube"}],
+                "server":{"host":$host,"snapserver":{"controlProtocolVersion":1,"name":"Snapserver","protocolVersion":1,"version":"0.34.0"}},
+                "streams":[{"id":"CapulloTube","properties":{},"status":"playing","uri":{
+                    "fragment":"","host":"","path":"/CapulloTube","query":$query,
+                    "raw":"jni:///CapulloTube?chunk_ms=20&codec=pcm&idle_threshold=10000&name=CapulloTube&sampleformat=48000%3A16%3A2","scheme":"jni"}}]
+            }}}
+        """.trimIndent()
+        val response = decode(raw) as ServerGetStatusResponse
+        val only = response.result.server.groups.single().clients.single()
+        assertEquals("02:00:00:aa", only.id)
+        assertEquals(150, only.config.latency)
+        assertEquals("jni", response.result.server.streams.single().uri.scheme)
+    }
+
     @Test
     fun `notifications still route through the method-based selector`() {
         val response = decode(
