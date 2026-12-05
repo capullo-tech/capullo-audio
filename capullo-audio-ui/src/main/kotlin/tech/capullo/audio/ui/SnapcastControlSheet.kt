@@ -43,6 +43,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tech.capullo.audio.snapcast.Group
+import tech.capullo.audio.snapcast.isLocal
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -438,11 +439,7 @@ fun SnapcastControlSheet(
                     // only this device's OWN row is editable (server stays fully editable via its own
                     // broadcaster sheet). Note this is COOPERATIVE - the real snapserver has no lock/ACL
                     // concept, so this UI gate is the enforcement for our own clients.
-                    val isSelf = localClientId.isNotEmpty() && (
-                        client.id == localClientId ||
-                            client.id.contains(localClientId) ||
-                            localClientId.contains(client.id)
-                        )
+                    val isSelf = client.isLocal(localClientId)
                     val editable = !(isStreamLocked && !isBroadcaster && !isSelf)
                     ClientCard(
                         name = displayName,

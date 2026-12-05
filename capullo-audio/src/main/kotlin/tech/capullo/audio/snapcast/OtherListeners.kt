@@ -14,14 +14,13 @@ import tech.capullo.audio.calibration.SyncCalibrator
  *
  * A web player counts. A calibration's reference tap does not: nobody hears it.
  *
- * [localId] is this phone's snapclient host id. The server's client id holds it and may add to
- * it, which is why the match is "contains", as everywhere else a client is told to be local.
+ * [localId] is this phone's snapclient host id; [isLocal] says which client is this phone's.
  */
 fun List<Group>.othersListening(localId: String): Boolean = any { group ->
     !group.muted && group.clients.any { client ->
         client.connected &&
             !client.config.volume.muted &&
             !client.id.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) &&
-            (localId.isEmpty() || !client.id.contains(localId))
+            !client.isLocal(localId)
     }
 }

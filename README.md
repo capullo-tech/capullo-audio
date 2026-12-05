@@ -14,6 +14,7 @@ Where this sits: see [Platform shape](https://github.com/capullo-tech/capullo-au
 |---|---|
 | `player` | `SnapcastPcmFormat`, `SnapcastPcmSink`, `SnapcastRenderersFactory` - the ExoPlayer tee → 48000/16/2 in-process PCM chain |
 | `snapcast` | `Snapserver`, `Snapclient`, `SnapcastStreamControl`, JSON-RPC, discovery, NSD |
+| `lyrics` | `LrclibClient` (lyrics from LRCLIB), `Lrc` and `Lyrics` (the LRC parser), `LyricsTiming` (the lyrics delay against the speakers). The Compose views are in `capullo-audio-ui`, package `ui.lyrics` |
 | (root) | `CapulloAudioEngine` - the public facade wiring source → player → snapserver → control plugin |
 | `assets/webui` | the bundled Snapcast web player (`index.html`) |
 
