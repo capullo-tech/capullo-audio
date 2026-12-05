@@ -60,6 +60,8 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.androidx.core.ktx)
+    // collectAsStateWithLifecycle: the lyrics views read the player's position only while shown.
+    implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.zxing.core) // QR encoding for ListenQrDialog
 
 }
