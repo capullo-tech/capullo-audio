@@ -1,6 +1,5 @@
 package tech.capullo.audio.calibration
 
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -67,6 +66,9 @@ class SyncCalibrator(
      *  Null when the host offers no such channel, in which case a default-volume target simply
      *  stays unboostable. See [OsVolumeBoost]. */
     private val publishOsBoost: (suspend (targets: Map<String, Int>, leaseMs: Long) -> Unit)? = null,
+    /** Gets every line this class logs, measurements included, as a record that outlives logcat.
+     *  Null keeps logcat only. See [CalibrationLog]. */
+    private val runLog: CalibrationLog? = null,
 ) {
 
     /** Correlation of the most recent [micMeasure], kept so a known lag's LEVEL can be read back
@@ -205,9 +207,9 @@ class SyncCalibrator(
         // rule that a silent instrument is not a speaker.
         val allClients = connectedClients.filterNot { isReferenceTap(it) }
         val taps = connectedClients.size - allClients.size
-        if (taps > 0) Log.i(TAG, "ignoring $taps reference tap client(s) — they emit no sound")
+        if (taps > 0) runLog.i(TAG, "ignoring $taps reference tap client(s) — they emit no sound")
         if (allClients.size < 2) {
-            _state.value = State.Failed("need at least 2 connected clients, got ${allClients.size}")
+            fail("need at least 2 connected clients, got ${allClients.size}")
             return false
         }
         // EXCLUDE MUTED CLIENTS UP FRONT. A muted speaker emits nothing, so the mic cannot find it
@@ -217,7 +219,7 @@ class SyncCalibrator(
         // probe fault rather than the real reason. Skip it and say so.
         val reference = allClients.first()
         if (reference.muted) {
-            _state.value = State.Failed(
+            fail(
                 "the reference speaker ${reference.name} is muted — everything is measured against " +
                     "it, so unmute it and re-run",
             )
@@ -231,11 +233,15 @@ class SyncCalibrator(
             "; skipped (muted): " + muted.joinToString { it.name }
         }
         if (clients.size < 2) {
-            _state.value = State.Failed(
-                "no unmuted speaker to calibrate against ${reference.name}$mutedNote",
-            )
+            fail("no unmuted speaker to calibrate against ${reference.name}$mutedNote")
             return false
         }
+        // The room as the run found it. The journal has it too, but only until the run ends.
+        runLog.i(
+            TAG,
+            "run starts, reference first: " +
+                clients.joinToString { "${it.name} ${it.latencyMs}ms ${it.volumePercent}%" } + mutedNote,
+        )
         intended.clear()
         levelCaptures.clear()
         levelCaptureSwapSuspect.clear()
@@ -252,7 +258,7 @@ class SyncCalibrator(
                 clients.associate { it.id to ClientSnapshot(it.latencyMs, it.volumePercent, it.muted) },
             )
         ) {
-            _state.value = State.Failed("could not journal pre-run state — aborting to stay crash-safe")
+            fail("could not journal pre-run state — aborting to stay crash-safe")
             return false
         }
         tapArm(ring)
@@ -290,16 +296,16 @@ class SyncCalibrator(
                 val stillBad = reconcile(intended)
                 if (stillBad.isNotEmpty()) {
                     val referenceId = clients.first().id
-                    if (referenceId in stillBad) Log.e(TAG, "reference latency read-back failed")
+                    if (referenceId in stillBad) runLog.e(TAG, "reference latency read-back failed")
                     val badTargets = stillBad.filterNot { it == referenceId }
                     if (badTargets.isNotEmpty()) {
                         result = false
                         val prev = (_state.value as? State.Done)?.summary
                             ?: (_state.value as? State.Failed)?.reason ?: ""
-                        _state.value = State.Failed("read-back FAILED for $badTargets; $prev")
+                        fail("read-back FAILED for $badTargets; $prev")
                     }
                 }
-                if (_state.value is State.Running) _state.value = State.Failed("aborted")
+                if (_state.value is State.Running) fail("aborted")
             }
         }
         return result
@@ -324,7 +330,7 @@ class SyncCalibrator(
      * end. Proven in the unit test only; not run on hardware.
      */
     private suspend fun putBackCancelledRun(clients: List<CalClient>) = withContext(NonCancellable) {
-        Log.w(TAG, "run cancelled: ${clients.size} client(s) go back to their pre-run state")
+        runLog.w(TAG, "run cancelled: ${clients.size} client(s) go back to their pre-run state")
         clients.forEach {
             control.sendSetLatency(it.id, it.latencyMs)
             control.sendSetVolume(it.id, muted = it.muted, percent = it.volumePercent)
@@ -332,7 +338,7 @@ class SyncCalibrator(
         // An OS-volume boost would end with its lease; ending it now is one publish.
         publishOsBoost?.invoke(emptyMap(), 0)
         journal?.clear()
-        _state.value = State.Failed("stopped; latencies and volumes are as before the run")
+        fail("stopped; latencies and volumes are as before the run")
     }
 
     // ---- v1 strategy: sequential pair rounds, others muted -------------------------
@@ -553,7 +559,7 @@ class SyncCalibrator(
         val probeSet = levelSet ?: PROBE_SET_MS
         val harvest = harvestLevels && levelSet != null
         if (harvestLevels && levelSet == null) {
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: not harvesting levels from this pair — no probe set separates 2 speakers " +
                     "within the ${MAX_VERIFIED_PROBE_MS}ms verified write envelope",
@@ -656,7 +662,7 @@ class SyncCalibrator(
         // remaining captures to change its own outcome.
         for (attempt in 0 until probeRepeats) {
             if (harvest && attempt >= PROBE_REPEATS && samples.isEmpty() && rescues.isEmpty()) {
-                Log.i(
+                runLog.i(
                     TAG,
                     "${target.name}: abandoning the harvest round's remaining " +
                         "${probeRepeats - attempt} capture(s) — $attempt probes produced no " +
@@ -767,7 +773,7 @@ class SyncCalibrator(
                 .maxByOrNull { g -> g.distinctBy { it.capture }.size }
                 ?.takeIf { g -> g.distinctBy { it.capture }.size >= quorum }
             if (group != null) {
-                Log.i(
+                runLog.i(
                     TAG,
                     "reference ${reference.name} rescued at its expected probe position: " +
                         group.joinToString {
@@ -814,13 +820,13 @@ class SyncCalibrator(
             }
         }
         val deltaMs = weightedMedian(samples)
-        Log.i(
+        runLog.i(
             TAG,
             "${target.name}: probe samples=${samples.map { it.first }} " +
                 "weights=${samples.map { "%.0f".format(it.second) }} weighted-median=${deltaMs}ms",
         )
         val newLatency = target.latencyMs + deltaMs
-        Log.i(
+        runLog.i(
             TAG,
             "pair ${reference.name}/${target.name}: delta=${deltaMs}ms " +
                 "latency ${target.latencyMs} -> $newLatency",
@@ -946,7 +952,7 @@ class SyncCalibrator(
                 RESCUE_MIN_Z,
                 vTiming,
             )?.also { (r, t) ->
-                Log.i(
+                runLog.i(
                     TAG,
                     "verify: pair identified via targeted window fallback " +
                         "ref=%.1fms(z=%.1f) tgt=%.1fms(z=%.1f)".format(r.lagMs, r.z, t.lagMs, t.z),
@@ -965,7 +971,7 @@ class SyncCalibrator(
             val rl = vLevel?.invoke(vRef.lagMs)
             val tl = vLevel?.invoke(vTgt.lagMs)
             if (rl != null && tl != null && rl > 0.0 && tl > 0.0) {
-                Log.i(
+                runLog.i(
                     TAG,
                     "level capture ${levelCaptures.size}: " +
                         "${reference.name}@%.1fms=%.3e ".format(vRef.lagMs, rl) +
@@ -1068,7 +1074,7 @@ class SyncCalibrator(
             val swapSuspect = abs(seedSpacing - spacingMs) > SWAP_GEOMETRY_TOL_MS
             val rl = c.read(refLag)
             val tl = c.read(tgtLag)
-            Log.i(
+            runLog.i(
                 TAG,
                 "level capture ${levelCaptures.size}: " +
                     "${reference.name}@%.1fms=%.3e ".format(refLag, rl) +
@@ -1122,7 +1128,7 @@ class SyncCalibrator(
     ): Boolean {
         val probeSet = levelProbeSet(2)
         if (probeSet == null) {
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: no levels-only round for ${target.name} — no probe set separates " +
                     "2 speakers within the ${MAX_VERIFIED_PROBE_MS}ms verified write envelope",
@@ -1166,7 +1172,7 @@ class SyncCalibrator(
             // pair by construction, so it must use that matcher.
             val vBase = measurer.measure(PAIR_PEAKS, sources = 2)
             if (vBase == null) {
-                Log.w(TAG, "balance: levels-only round for ${target.name} — baseline measurement failed")
+                runLog.w(TAG, "balance: levels-only round for ${target.name} — baseline measurement failed")
                 return false
             }
             val vBaseFull = measurer.fullPeaks() ?: vBase
@@ -1178,7 +1184,7 @@ class SyncCalibrator(
             val refProbe = reference.latencyMs - refOff
             val tgtProbe = targetLatencyMs - tgtOff
             progress("${target.name}: probing for levels…")
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: levels-only probe ${reference.name}→${refProbe}ms " +
                     "${target.name}→${tgtProbe}ms (offsets $refOff/$tgtOff, " +
@@ -1210,7 +1216,7 @@ class SyncCalibrator(
             // its own floor with no way back.
             for (attempt in 0 until PROBE_REPEATS * 2) {
                 if (cands.size >= LEVEL_HARVEST_ENOUGH) {
-                    Log.i(
+                    runLog.i(
                         TAG,
                         "balance: levels-only round stopping at ${cands.size} usable capture(s) " +
                             "after $attempt probe(s) — enough for the estimator, so the " +
@@ -1240,7 +1246,7 @@ class SyncCalibrator(
                         val (r, t) = pair
                         cands += LevelCand(attempt, read, peak, r.lagMs, t.lagMs, r.z, t.z)
                     } else {
-                        Log.i(
+                        runLog.i(
                             TAG,
                             "balance: levels-only capture $attempt could not identify the pair — " +
                                 "at their real volumes one speaker is under the floor",
@@ -1259,14 +1265,14 @@ class SyncCalibrator(
         }
         val gained = levelCaptures.size - before
         if (gained == 0) {
-            Log.w(
+            runLog.w(
                 TAG,
                 "balance: levels-only round for ${target.name} harvested nothing — at their real " +
                     "volumes the speakers did not clear the measurement floor. This is the expected " +
                     "decline, not a fault: the boost that found them for sync is not available here.",
             )
         } else {
-            Log.i(TAG, "balance: levels-only round for ${target.name} harvested $gained capture(s)")
+            runLog.i(TAG, "balance: levels-only round for ${target.name} harvested $gained capture(s)")
         }
         return gained > 0
     }
@@ -1297,7 +1303,7 @@ class SyncCalibrator(
         val probeSet = levelSet ?: PROBE_SET_MS
         val harvestLevels = levelSet != null
         if (!harvestLevels) {
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: not harvesting levels — ${sim.size + 1} speakers cannot be separated by " +
                     "the ~380ms the level readout needs within the ${MAX_VERIFIED_PROBE_MS}ms " +
@@ -1370,7 +1376,7 @@ class SyncCalibrator(
                 commitLatency(reference.id, reference.latencyMs)
 
                 val refMatch = attr.matches[0]
-                Log.i(
+                runLog.i(
                     TAG,
                     "attribution: drift=${"%.0f".format(attr.driftMs)}ms " +
                         "ref=${refMatch?.let { "%.1f→%.1f".format(it.baselineLagMs, it.probedLagMs) }} " +
@@ -1411,7 +1417,7 @@ class SyncCalibrator(
                 if (probedLevels.size >= 2) {
                     // Same provenance line as the pair path: matched lag and raw value per client,
                     // plus the drift, so a swapped attribution is readable in the log.
-                    Log.i(
+                    runLog.i(
                         TAG,
                         "level capture ${levelCaptures.size}: " + probedLevels.entries.joinToString {
                             val lag = attr.matches
@@ -1455,7 +1461,7 @@ class SyncCalibrator(
                     val dH1 = PeakAttribution.halfDelta(probedH1, refProbed, m.probedLagMs, refOffset, off, SPLIT_FIND_MS)
                     val dH2 = PeakAttribution.halfDelta(probedH2, refProbed, m.probedLagMs, refOffset, off, SPLIT_FIND_MS)
                     val consistent = dH1 != null && dH2 != null && abs(dH1 - dH2) <= SPLIT_TOL_MS
-                    Log.i(TAG, "${sim[i].name}: delta=$deltaMs halves=$dH1/$dH2 consistent=$consistent")
+                    runLog.i(TAG, "${sim[i].name}: delta=$deltaMs halves=$dH1/$dH2 consistent=$consistent")
                     Candidate(sim[i], i, off, consistent, deltaMs)
                 }
                 val unattributed = sim.indices.filter { attr.matches[it + 1] == null }.map { sim[it] }
@@ -1498,7 +1504,7 @@ class SyncCalibrator(
                 // Only tracked targets get the aligned value committed; the rest restored.
                 progress("verifying ${toApply.size} client(s) (differential)…")
                 toApply.forEach { c ->
-                    Log.i(TAG, "${c.client.name}: delta=${c.deltaMs}ms verify-probe ${c.offMs}ms")
+                    runLog.i(TAG, "${c.client.name}: delta=${c.deltaMs}ms verify-probe ${c.offMs}ms")
                     control.sendSetLatency(c.client.id, c.client.latencyMs + c.deltaMs - c.offMs)
                 }
                 delay(SETTLE_MS)
@@ -1513,7 +1519,7 @@ class SyncCalibrator(
                 }
                 val offsets = toApply.associate { it.idx to it.offMs }
                 val conf = PeakAttribution.confirmTracking(verify, offsets, MATCH_TOL_MS)
-                Log.i(
+                runLog.i(
                     TAG,
                     "verify: ref=${conf.referenceLagMs?.let { "%.1f".format(it) }} " +
                         "tracked=${conf.tracked.keys.map { sim[it].name }}",
@@ -1531,7 +1537,7 @@ class SyncCalibrator(
                         // Don't discard it: restore and re-measure it on the robust muted
                         // pair path (which re-writes, overwriting this intended entry), so
                         // one flaky target can't waste the whole batch.
-                        Log.w(TAG, "${c.client.name}: not confirmed in batch — retrying via pair round")
+                        runLog.w(TAG, "${c.client.name}: not confirmed in batch — retrying via pair round")
                         commitLatency(c.client.id, c.client.latencyMs)
                         fallback += c.client
                         outcomes[c.client.id] = "${c.client.name}: not confirmed in batch — retrying via pair round"
@@ -1603,7 +1609,7 @@ class SyncCalibrator(
         var actual = read()
         val bad = intended.filterNot { (id, v) -> actual[id] == v }
         if (bad.isEmpty()) return emptySet()
-        Log.w(TAG, "read-back mismatch, retrying: ${bad.keys}")
+        runLog.w(TAG, "read-back mismatch, retrying: ${bad.keys}")
         bad.forEach { (id, v) -> control.sendSetLatency(id, v) }
         control.sendGetStatus()
         delay(READBACK_MS)
@@ -1616,7 +1622,7 @@ class SyncCalibrator(
             actual = read()
             still = intended.filterNot { (id, v) -> actual[id] == v }.keys
         }
-        if (still.isNotEmpty()) Log.e(TAG, "read-back FAILED after retry: $still")
+        if (still.isNotEmpty()) runLog.e(TAG, "read-back FAILED after retry: $still")
         return still
     }
 
@@ -1668,7 +1674,7 @@ class SyncCalibrator(
             if (cap != null) {
                 val snap = ring.snapshot()
                 val full = DelayMeasurement.estimateSpeakerDelays(snap, cap, peakCount, sources)
-                Log.i(TAG, "peaks: " + full.joinToString { "%.1fms(z=%.1f)".format(it.lagMs, it.z) })
+                runLog.i(TAG, "peaks: " + full.joinToString { "%.1fms(z=%.1f)".format(it.lagMs, it.z) })
                 val salient = full.filter { it.z >= MIN_PEAK_Z }
                 if (salient.isNotEmpty()) {
                     val h = cap.pcm.size / 2
@@ -1700,7 +1706,7 @@ class SyncCalibrator(
                 val m = DelayMeasurement.measure(snapshot, capture, peakCount, sources)
                 lastMeasurement = m
                 val peaks = m?.peaks ?: emptyList()
-                Log.i(TAG, "peaks: " + peaks.joinToString { "%.1fms(z=%.1f)".format(it.lagMs, it.z) })
+                runLog.i(TAG, "peaks: " + peaks.joinToString { "%.1fms(z=%.1f)".format(it.lagMs, it.z) })
                 val salient = peaks.filter { it.z >= MIN_PEAK_Z }
                 if (salient.isNotEmpty()) return salient
             }
@@ -1717,21 +1723,29 @@ class SyncCalibrator(
     /** Restores the target's latency and reports the failure; terminal state is decided by
      *  the pair loop (other targets may still succeed). */
     private suspend fun failPair(target: CalClient, reason: String): PairResult? {
-        Log.w(TAG, "pair ${target.name} failed: $reason — restoring latency ${target.latencyMs}")
+        runLog.w(TAG, "pair ${target.name} failed: $reason — restoring latency ${target.latencyMs}")
         commitLatency(target.id, target.latencyMs)
         progress("${target.name}: $reason")
         return null
     }
 
     private fun progress(message: String) {
-        Log.i(TAG, message)
+        runLog.i(TAG, message)
         _state.value = State.Running(message)
     }
 
     private fun finish(success: Boolean, summary: String) {
         val full = summary + mutedNote
-        Log.i(TAG, "${if (success) "done" else "failed"}: $full")
+        runLog.i(TAG, "${if (success) "done" else "failed"}: $full")
         _state.value = if (success) State.Done(full) else State.Failed(full)
+    }
+
+    /** An end that no measurement decided: a refusal before the run, a failed read-back, a stop.
+     *  Until 2026-12 these changed the state only, so a run could end with no last line in the
+     *  logs: what the user was told was nowhere to be read afterwards. */
+    private fun fail(reason: String) {
+        runLog.w(TAG, "failed: $reason")
+        _state.value = State.Failed(reason)
     }
 
     // ---- volume balance ------------------------------------------------------------
@@ -1757,7 +1771,7 @@ class SyncCalibrator(
         // logged median with no spread behind it is a number nobody can act on.
         levelCaptures.forEachIndexed { i, capture ->
             val loudest = capture.values.maxOrNull() ?: return@forEachIndexed
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: capture $i " + capture.entries.joinToString {
                     // Raw value printed in exponent form: it is a normalized correlation (~1e-2),
@@ -1794,7 +1808,7 @@ class SyncCalibrator(
             // remaining levers are physical (move the speaker, raise its device volume). If it
             // never ran, the round ended on a path that left the pair's misalignment unmeasured,
             // so there was no geometry to harvest at and re-running is the useful advice.
-            Log.i(
+            runLog.i(
                 TAG,
                 if (levelRecoveryAttempted) {
                     "balance: no levels this run — sync needed a detectability boost, and the " +
@@ -1808,7 +1822,7 @@ class SyncCalibrator(
                 },
             )
         } else if (undetected.isNotEmpty()) {
-            Log.w(
+            runLog.w(
                 TAG,
                 "balance: NOT DETECTED by the mic: ${undetected.joinToString { it.name }} — " +
                     "each is too far, too quiet at its device volume, or masked by a louder " +
@@ -1820,7 +1834,7 @@ class SyncCalibrator(
             // to carry it — a follow-up, not a log call.
         }
         if (measured.size < 2) {
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: skipped — only ${measured.size} client(s) measured at least " +
                     "$MIN_LEVEL_SAMPLES time(s) unboosted (${levelCaptures.size} usable capture(s))",
@@ -1829,20 +1843,20 @@ class SyncCalibrator(
         }
         val describe = { m: VolumeBalance.Client -> "${name(m.id)}=${"%.2f".format(m.measuredLevel)}" }
         if (VolumeBalance.isBalanced(measured)) {
-            Log.i(TAG, "balance: already even at the mic (${measured.joinToString { describe(it) }})")
+            runLog.i(TAG, "balance: already even at the mic (${measured.joinToString { describe(it) }})")
             return
         }
         val gains = VolumeBalance.computeGains(measured)
         if (gains == null) {
-            Log.i(TAG, "balance: nothing to act on (${measured.joinToString { describe(it) }})")
+            runLog.i(TAG, "balance: nothing to act on (${measured.joinToString { describe(it) }})")
             return
         }
         val current = measured.associate { it.id to it.gainPercent }
         if (!VolumeBalance.isWorthApplying(current, gains)) {
-            Log.i(TAG, "balance: correction too small to write ($current -> $gains)")
+            runLog.i(TAG, "balance: correction too small to write ($current -> $gains)")
             return
         }
-        Log.i(TAG, "balance: levels ${measured.joinToString { describe(it) }} volumes $current -> $gains")
+        runLog.i(TAG, "balance: levels ${measured.joinToString { describe(it) }} volumes $current -> $gains")
         // Record what is about to be overwritten BEFORE overwriting it, so an interruption can never
         // leave written volumes with no way back. Only the clients actually being written are
         // recorded: restoring a client the balance never touched would be its own surprise.
@@ -1882,7 +1896,7 @@ class SyncCalibrator(
      */
     suspend fun undoBalance(): List<String> {
         val previous = volumeUndo?.load() ?: return emptyList()
-        Log.i(TAG, "undoing balance for ${previous.size} client(s): $previous")
+        runLog.i(TAG, "undoing balance for ${previous.size} client(s): $previous")
         withContext(NonCancellable) {
             previous.forEach { (id, percent) ->
                 control.sendSetVolume(id, muted = false, percent = percent)
@@ -1964,7 +1978,7 @@ class SyncCalibrator(
                 // against the round's 377 — geometry perfect, and the whole run was declined
                 // anyway, on a room that genuinely needed correcting.
                 if (swapSuspect.any { it }) {
-                    Log.w(
+                    runLog.w(
                         TAG,
                         "balance: $id DECLINED — captures disagree on SIGN ($fmt dB) AND at least " +
                             "one capture's geometry departs from the round's spacing: a swapped " +
@@ -1972,7 +1986,7 @@ class SyncCalibrator(
                     )
                     continue
                 }
-                Log.i(
+                runLog.i(
                     TAG,
                     "balance: $id captures disagree on SIGN ($fmt dB) but every capture's geometry " +
                         "matches the round's spacing — treating as noise near balance, and letting " +
@@ -1982,7 +1996,7 @@ class SyncCalibrator(
             val mid = median(samples)
             val agreed = samples.filter { abs(it - mid) <= LEVEL_AGREEMENT_DB }
             if (agreed.size < MIN_LEVEL_SAMPLES) {
-                Log.i(
+                runLog.i(
                     TAG,
                     "balance: $id DECLINED — only ${agreed.size} of ${samples.size} capture(s) " +
                         "agree within ${LEVEL_AGREEMENT_DB}dB of the median %+.1fdB ($fmt dB); ".format(mid) +
@@ -1991,7 +2005,7 @@ class SyncCalibrator(
                 continue
             }
             val estimate = median(agreed)
-            Log.i(
+            runLog.i(
                 TAG,
                 "balance: $id level %+.1fdB from ${agreed.size}/${samples.size} agreeing capture(s) "
                     .format(estimate) + "(spread %.1fdB)".format(
@@ -2043,15 +2057,17 @@ class SyncCalibrator(
          * pre-run latency via [setLatency] and volume via [setVolume], then clear the journal.
          * Call once at host startup
          * (after the server control connection is up) BEFORE any new run. Safe to call when
-         * no journal exists (returns empty). Returns the restored client ids.
+         * no journal exists (returns empty). Returns the restored client ids. [runLog] gets the
+         * line that says so, after the lines of the run that died.
          */
         suspend fun recover(
             journal: CalibrationJournal,
             setLatency: suspend (clientId: String, latencyMs: Int) -> Unit,
             setVolume: suspend (clientId: String, muted: Boolean, percent: Int) -> Unit,
+            runLog: CalibrationLog? = null,
         ): List<String> {
             val pending = journal.load() ?: return emptyList()
-            Log.w(TAG, "recovering ${pending.size} client(s) from an interrupted run: ${pending.keys}")
+            runLog.w(TAG, "recovering ${pending.size} client(s) from an interrupted run: ${pending.keys}")
             // Blind restore of pre-run state (latency AND volume/mute) — NOT compare-and-restore:
             // the likeliest crash state is a transient probe value (latency − probe, and possibly
             // a muted "other" from a pair round) that matches no durable record, so a

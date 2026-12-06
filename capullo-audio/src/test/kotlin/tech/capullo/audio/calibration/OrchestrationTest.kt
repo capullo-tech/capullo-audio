@@ -1709,6 +1709,57 @@ class OrchestrationTest {
         )
     }
 
+    @Test
+    fun `a run leaves its start, its measurements and its result in the calibration log`() = runTest {
+        // The scene of the batch test above: both targets align in one probed measurement.
+        val control = FakeControl(mapOf("ref" to 0, "a" to 0, "b" to 0))
+        val measurer = SceneMeasurer(
+            control,
+            intrinsic = mapOf("ref" to 1000.0, "a" to 1150.0, "b" to 1220.0),
+            z = mapOf("ref" to 40.0, "a" to 25.0, "b" to 20.0),
+        )
+        val lines = mutableListOf<String>()
+        val cal = SyncCalibrator(
+            tapArm = {},
+            control = control,
+            readLatencies = { control.latency.toMap() },
+            measurerFactory = { measurer },
+            runLog = { lines += it },
+        )
+        assertTrue(cal.calibrate(clients("ref" to 0, "a" to 0, "b" to 0)))
+
+        assertEquals("I run starts, reference first: ref 0ms 100%, a 0ms 100%, b 0ms 100%", lines.first())
+        // The numbers the split-half gate saw, which is what a question about the gate needs.
+        assertTrue(
+            "no gate line for a in $lines",
+            lines.any { Regex("""I a: delta=150 halves=\d+/\d+ consistent=true""").matches(it) },
+        )
+        // Every step the user was shown is in the log, in the order it was shown.
+        assertTrue(lines.indexOfFirst { it.startsWith("I priming reference ring") } == 1)
+        val done = cal.state.value as SyncCalibrator.State.Done
+        assertEquals("I done: ${done.summary}", lines.last { it.startsWith("I done: ") })
+    }
+
+    @Test
+    fun `a run that is refused before it measures says why in the calibration log`() = runTest {
+        val control = FakeControl(mapOf("ref" to 0, "t" to 0))
+        val lines = mutableListOf<String>()
+        val cal = SyncCalibrator(
+            tapArm = {},
+            control = control,
+            readLatencies = { control.latency.toMap() },
+            runLog = { lines += it },
+        )
+        cal.calibrate(
+            listOf(
+                SyncCalibrator.CalClient("ref", "ref", 0, 100, true), // muted reference
+                SyncCalibrator.CalClient("t", "t", 0, 100, false),
+            ),
+        )
+        val failed = cal.state.value as SyncCalibrator.State.Failed
+        assertEquals(listOf("W failed: ${failed.reason}"), lines)
+    }
+
     private companion object {
         /** Mirrors SyncCalibrator.BOOST_FLOOR_PERCENT (private there). */
         const val BATCH_BOOST_FLOOR = 50
