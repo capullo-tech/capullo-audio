@@ -1,7 +1,6 @@
 package tech.capullo.audio.calibration
 
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -77,6 +76,9 @@ class CalibrationHost(
     private val journal: CalibrationJournal? = null,
     private val history: CalibrationHistory? = null,
     private val volumeUndo: VolumeUndo? = null,
+    /** Gets what the host and the calibrator log, as a record that outlives logcat: refusals,
+     *  the track that played, every line of the run. See [CalibrationLog]. */
+    private val runLog: CalibrationLog? = null,
 ) {
 
     /** Arms a reference PCM source, returning the action that disarms it, or null when this device
@@ -110,7 +112,7 @@ class CalibrationHost(
      */
     fun stop(reason: String) {
         val running = job?.takeIf { it.isActive } ?: return
-        Log.w(TAG, "calibrate stopped: $reason")
+        runLog.w(TAG, "calibrate stopped: $reason")
         stopReason = reason
         running.cancel()
     }
@@ -129,7 +131,7 @@ class CalibrationHost(
      * intent, and that has cost real debugging time on the rig.
      */
     fun refuse(reason: String) {
-        Log.w(TAG, "calibrate refused: $reason")
+        runLog.w(TAG, "calibrate refused: $reason")
         _state.value = SyncCalibrator.State.Failed(reason)
     }
 
@@ -143,11 +145,11 @@ class CalibrationHost(
      */
     fun start(scope: CoroutineScope) {
         if (isRunning) {
-            Log.w(TAG, "calibrate ignored: a run is already in progress")
+            runLog.w(TAG, "calibrate ignored: a run is already in progress")
             return
         }
         fun fail(reason: String) {
-            Log.w(TAG, "calibrate refused: $reason")
+            runLog.w(TAG, "calibrate refused: $reason")
             _state.value = SyncCalibrator.State.Failed(reason)
         }
         val ctl = control() ?: return fail("no server control connection")
@@ -172,7 +174,7 @@ class CalibrationHost(
                     // looking at the microphone instead of at the missing reference.
                     reference.arm(ring)
                         ?: run {
-                            Log.w(TAG, "no reference source armed — the run will find silence")
+                            runLog.w(TAG, "no reference source armed — the run will find silence")
                             null
                         }
                 } else {
@@ -186,6 +188,7 @@ class CalibrationHost(
             history = history,
             volumeUndo = volumeUndo,
             publishOsBoost = publishOsBoost,
+            runLog = runLog,
         )
         stopReason = null
         job = scope.launch {
@@ -196,7 +199,7 @@ class CalibrationHost(
                     while (true) {
                         val s = now()
                         if (s != last) {
-                            Log.i(TAG, "track: $s")
+                            runLog.i(TAG, "track: $s")
                             last = s
                         }
                         delay(TRACK_POLL_MS)
@@ -229,7 +232,7 @@ class CalibrationHost(
     suspend fun undoBalance(): List<String> {
         val ctl = control() ?: return emptyList()
         val previous = volumeUndo?.load() ?: return emptyList()
-        Log.i(TAG, "undoing balance for ${previous.size} client(s): $previous")
+        runLog.i(TAG, "undoing balance for ${previous.size} client(s): $previous")
         previous.forEach { (id, pct) -> ctl.sendSetVolume(id, muted = false, percent = pct) }
         volumeUndo.clear()
         return previous.keys.toList()
@@ -247,6 +250,7 @@ class CalibrationHost(
             j,
             { id, latencyMs -> ctl.sendSetLatency(id, latencyMs) },
             { id, muted, percent -> ctl.sendSetVolume(id, muted, percent) },
+            runLog,
         )
     }
 
