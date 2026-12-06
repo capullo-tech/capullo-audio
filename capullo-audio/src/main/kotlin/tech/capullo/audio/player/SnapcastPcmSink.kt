@@ -55,10 +55,19 @@ class SnapcastPcmSink(
     @Volatile private var priming = false
     private var silenceThread: Thread? = null
 
-    // 40 ms of guaranteed SnapcastPcmFormat = 1920 frames * 4 bytes, zero-initialized direct buffer.
-    private val silenceBuf: ByteBuffer = ByteBuffer.allocateDirect(
-        SnapcastPcmFormat.SAMPLE_RATE_HZ * SILENCE_CHUNK_MS / 1000 * SnapcastPcmFormat.BYTES_PER_FRAME,
-    ).order(ByteOrder.LITTLE_ENDIAN)
+    // The keep-alive's whole target level of guaranteed SnapcastPcmFormat silence, zero-initialized:
+    // one pass never owes more than that.
+    private val silenceBuf: ByteBuffer = ByteBuffer.allocateDirect(KEEP_ALIVE_LEVEL_BYTES)
+        .order(ByteOrder.LITTLE_ENDIAN)
+
+    // What the server's ring holds, by the writes that went in (see PcmRingLevel). Guarded by
+    // writeLock, as is the server it belongs to.
+    private val ringLevel = PcmRingLevel(
+        bytesPerSecond = SnapcastPcmFormat.SAMPLE_RATE_HZ * SnapcastPcmFormat.BYTES_PER_FRAME,
+        frameBytes = SnapcastPcmFormat.BYTES_PER_FRAME,
+        targetBytes = KEEP_ALIVE_LEVEL_BYTES,
+    )
+    private var ringServer: Snapserver? = null
 
     // Reusable direct staging buffer for heap-backed inputs (such as PcmPauseGate or CrossfadeMixer).
     // Guarded by writeLock.
@@ -81,14 +90,17 @@ class SnapcastPcmSink(
                             if (writeEnabled && !closed && gapExceeded()) {
                                 val srv = serverProvider()
                                 if (srv != null && srv.isRunning) {
-                                    silenceBuf.clear()
-                                    pcmTap?.write(silenceBuf)
-                                    writeDirect(srv, silenceBuf, 0, silenceBuf.limit())
+                                    val owed = levelOf(srv).silenceOwed(System.nanoTime())
+                                    if (owed > 0) {
+                                        silenceBuf.clear().limit(owed)
+                                        pcmTap?.write(silenceBuf)
+                                        writeDirect(srv, silenceBuf, 0, owed)
+                                    }
                                 }
                             }
                         }
                     }
-                    Thread.sleep(SILENCE_CHUNK_MS.toLong())
+                    Thread.sleep(KEEP_ALIVE_PASS_MS)
                 } catch (_: InterruptedException) {
                     break
                 } catch (e: Exception) {
@@ -195,11 +207,13 @@ class SnapcastPcmSink(
     }
 
     private fun writeDirect(srv: Snapserver, direct: ByteBuffer, offset: Int, length: Int) {
+        val level = levelOf(srv)
         var pos = offset
         var remaining = length
         while (remaining > 0 && !closed && writeEnabled && srv.isRunning) {
             val written = srv.writePcm(direct, pos, remaining)
             if (written > 0) {
+                level.wrote(written, System.nanoTime())
                 pos += written
                 remaining -= written
             } else {
@@ -214,6 +228,15 @@ class SnapcastPcmSink(
         }
     }
 
+    // A new server starts with an empty ring.
+    private fun levelOf(srv: Snapserver): PcmRingLevel {
+        if (srv !== ringServer) {
+            ringLevel.reset()
+            ringServer = srv
+        }
+        return ringLevel
+    }
+
     private fun stagingFor(bytes: Int): ByteBuffer {
         if (stagingBuf.capacity() < bytes) {
             stagingBuf = ByteBuffer.allocateDirect(maxOf(bytes, stagingBuf.capacity() * 2))
@@ -226,7 +249,23 @@ class SnapcastPcmSink(
     companion object {
         private const val TAG = "SnapcastPcmSink"
         private const val FADE_MS = 20
-        private const val SILENCE_CHUNK_MS = 40
+
+        // How often the keep-alive looks at the ring while no real PCM arrives (the sleep of one
+        // pass). Each pass writes what the ring is short of, so a pass that oversleeps costs
+        // nothing as long as the level covers it.
+        private const val KEEP_ALIVE_PASS_MS = 40L
+
+        // The level the keep-alive holds in the server's ring, in ms of PCM. It must cover the
+        // longest pass plus one server chunk (20 ms, snapserver's default chunk_ms): if the ring
+        // runs dry the reader falls behind its schedule and resyncs on the next chunk. Passes of
+        // 80 to 105 ms are inferred from the resyncs of the old fixed 40 ms keep-alive (40 to 65 ms
+        // each, OnePlus 3T, 2026-12-06); by inference that is Android's 50 ms timer slack for a
+        // process that is not in front. The cost: real PCM after a gap enters behind up to this
+        // much silence, so the broadcast resumes up to this much later after a pause.
+        private const val KEEP_ALIVE_LEVEL_MS = 200
+        private const val KEEP_ALIVE_LEVEL_BYTES = SnapcastPcmFormat.SAMPLE_RATE_HZ / 1000 *
+            KEEP_ALIVE_LEVEL_MS * SnapcastPcmFormat.BYTES_PER_FRAME
+
         private const val GAP_THRESHOLD_MS = 80L
         private const val BACKPRESSURE_SLEEP_MS = 5L
         private const val INITIAL_STAGING_BYTES = 64 * 1024
