@@ -41,26 +41,27 @@ class AndroidOsVolume(context: Context) : DeviceVolume {
 
 /**
  * File-backed [OsVolumeJournal] in the app's private storage: one line holding the pre-boost
- * media-volume index. Survives process death and reboots, so a boost the OS killed mid-run is
- * undone on the next start. [save] reports failure so the caller can refuse to boost rather than
- * strand the user's phone loud with no record of the original.
+ * media-volume index and the index the boost wrote. Survives process death and reboots, so a
+ * boost the OS killed mid-run is undone on the next start. [save] reports failure so the caller
+ * can refuse to boost rather than strand the user's phone loud with no record of the original.
  */
 class FileOsVolumeJournal(context: Context) : OsVolumeJournal {
 
     private val file = File(context.filesDir, "os_volume_journal")
 
-    override fun save(preBoostIndex: Int): Boolean = try {
-        file.writeText(preBoostIndex.toString())
+    override fun save(hold: OsVolumeHold): Boolean = try {
+        file.writeText("${hold.preBoostIndex} ${hold.boostedIndex}")
         true
     } catch (e: Exception) {
         Log.e(TAG, "save failed: ${e.message}")
         false
     }
 
-    override fun load(): Int? {
+    override fun load(): OsVolumeHold? {
         if (!file.exists()) return null
         return try {
-            file.readText().trim().toInt()
+            val (pre, boosted) = file.readText().trim().split(' ').map { it.toInt() }
+            OsVolumeHold(pre, boosted)
         } catch (e: Exception) {
             Log.e(TAG, "load failed, discarding journal: ${e.message}")
             clear()
