@@ -2,7 +2,6 @@ package tech.capullo.audio.snapcast
 
 import android.content.Context
 import android.media.AudioManager
-import android.os.Build
 import android.util.Log
 import androidx.core.content.edit
 import kotlinx.coroutines.channels.BufferOverflow
@@ -35,7 +34,12 @@ class Snapclient(private val context: Context) {
 
     private val lock = Any()
 
-    private val androidPlayer = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) "opensl" else "oboe"
+    // Oboe on every version: it drives AAudio from 8.1 and OpenSL ES below. snapcast's own
+    // "opensl" player cannot work in this build: oboe, linked into the same library, defines
+    // the global SL_IID_* symbols as null (it loads OpenSL ES itself and keeps private copies),
+    // so that player's first GetInterface fails with SL_RESULT_PARAMETER_INVALID. Seen on an
+    // Android 6.0.1 phone (HTC Desire 826), silent as a broadcaster and as a client.
+    private val androidPlayer = "oboe"
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val rate: Int = audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48_000
