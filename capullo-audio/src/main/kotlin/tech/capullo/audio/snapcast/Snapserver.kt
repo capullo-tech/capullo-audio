@@ -2,6 +2,7 @@ package tech.capullo.audio.snapcast
 
 import android.content.Context
 import android.util.Log
+import tech.capullo.audio.calibration.ProbeMixer
 import tech.capullo.audio.player.SnapcastPcmFormat
 import tech.capullo.lib_snapcast_android.JniPcmStreamConfig
 import tech.capullo.lib_snapcast_android.ServerConfig
@@ -34,6 +35,16 @@ class Snapserver(
     @Volatile private var nativeServer: SnapcastServer? = null
 
     @Volatile private var attachedControl: SnapcastStreamControl? = null
+
+    /**
+     * Adds a calibration's probes to the PCM as it enters the stream. Every write goes through
+     * it, so its frame count is the stream's; it does nothing until a calibration plays.
+     */
+    val probes = ProbeMixer(SnapcastPcmFormat.SAMPLE_RATE_HZ, SnapcastPcmFormat.CHANNEL_COUNT)
+
+    private val nativeOut = ProbeMixer.Out { buffer, offset, length ->
+        nativeServer?.writePcm(streamName, buffer, offset, length) ?: 0
+    }
 
     val isRunning: Boolean
         get() = nativeServer?.isRunning == true
@@ -97,7 +108,7 @@ class Snapserver(
     fun writePcm(buffer: ByteBuffer, offset: Int = buffer.position(), length: Int = buffer.remaining()): Int {
         val srv = nativeServer ?: return 0
         if (!srv.isRunning || length <= 0) return 0
-        return srv.writePcm(streamName, buffer, offset, length)
+        return probes.write(buffer, offset, length, nativeOut)
     }
 
     /** Stops the in-process Snapserver cleanly and detaches any [SnapcastStreamControl]. */

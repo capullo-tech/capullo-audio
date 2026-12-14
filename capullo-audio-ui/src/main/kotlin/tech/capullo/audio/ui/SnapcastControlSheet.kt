@@ -83,6 +83,10 @@ fun SnapcastControlSheet(
     // doing so. Pass null when this device cannot obtain reference PCM.
     onCalibrateSync: (() -> Unit)? = null,
     calibrationRunning: Boolean = false,
+    // Long press on the calibrate button: "Start fresh" after a confirmation ([StartFreshDialog]).
+    // Null: the long press does nothing.
+    onStartFresh: (() -> Unit)? = null,
+    // The line under the buttons: [calibrationStatusText] of the calibration's state.
     calibrationStatus: String = "",
     httpPort: Int = 1680,
     // Broadcaster's public (tunnel) link, shown by the QR dialog's Cloudflare chip.
@@ -113,6 +117,11 @@ fun SnapcastControlSheet(
             onSetPublicLink = onSetPublicLink,
             onDismiss = { showQr = false },
         )
+    }
+
+    var confirmStartFresh by remember { mutableStateOf(false) }
+    if (confirmStartFresh && onStartFresh != null) {
+        StartFreshDialog(onConfirm = onStartFresh, onDismiss = { confirmStartFresh = false })
     }
 
     ModalBottomSheet(
@@ -179,14 +188,26 @@ fun SnapcastControlSheet(
                         }
                     }
                     onCalibrateSync?.let { start ->
-                        IconButton(
-                            onClick = start,
-                            enabled = !calibrationRunning,
-                            modifier = Modifier.size(40.dp),
+                        // Short press = calibrate; long press = start fresh, like the reset beside
+                        // it, hence a combinedClickable Box sized like an IconButton.
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .combinedClickable(
+                                    enabled = !calibrationRunning,
+                                    onClick = start,
+                                    onLongClick = onStartFresh?.let { { confirmStartFresh = true } },
+                                ),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Mic,
-                                contentDescription = "Calibrate speaker sync with the microphone",
+                                contentDescription = if (onStartFresh != null) {
+                                    "Calibrate speaker sync with the microphone (long-press: start fresh)"
+                                } else {
+                                    "Calibrate speaker sync with the microphone"
+                                },
                                 tint = if (calibrationRunning) {
                                     MaterialTheme.colorScheme.primary
                                 } else {

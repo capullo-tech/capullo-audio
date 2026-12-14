@@ -107,6 +107,10 @@ class SyncCalibrator(
         data object Idle : State()
         data class Running(val message: String) : State()
         data class Done(val summary: String) : State()
+
+        /** Some speakers are aligned and the rest were left out with nothing written (they
+         *  do not hold still, or were not heard). Only [UltrasoundCalibrator] ends this way. */
+        data class Partly(val summary: String) : State()
         data class Failed(val reason: String) : State()
     }
 
@@ -2187,7 +2191,7 @@ class SyncCalibrator(
             return if (set.max() <= MAX_VERIFIED_PROBE_MS) set else null
         }
 
-        private const val WEB_CLIENT_PREFIX = "qcweb-"
+        internal const val WEB_CLIENT_PREFIX = "qcweb-"
 
         /** Id prefix the host must give the reference-tap snapclient of a client-side run, so the
          *  calibrator can tell a silent instrument from a speaker. Rig-verified 2026-08-19: a
