@@ -1,0 +1,1161 @@
+package tech.capullo.audio.calibration
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import tech.capullo.audio.calibration.SyncCalibrator.CalClient
+import tech.capullo.audio.calibration.SyncCalibrator.State
+import java.util.Locale
+import java.util.TreeMap
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * The ultrasound run: aligns the speakers of a broadcast by turns. One speaker at a time is
+ * unmuted and plays probes the detector knows exactly ([ProbeSignal], [ProbeDetector]), mixed
+ * into the stream by the server ([ProbeMixer]) while the music goes on. The probes are high
+ * sweeps, not all of them inaudible: the last tier (12-16 kHz) is heard by most people.
+ * `DESIGN-turn-calibration.md` has the reasons and the rig numbers behind every constant here.
+ *
+ * **Time.** The mixer says at which frame of the stream a probe starts; the detector says at
+ * which sample of the capture it arrives. Their difference, the LAG, is the same for every
+ * probe of one speaker as long as the stream runs without a break, whatever the clocks say.
+ * A target's offset is the median of its lags minus the median of the reference's, inside one
+ * capture. The reference is this device's own speaker, the first of the clients.
+ *
+ * **A run.** Reference, every target, reference again. If the reference does not come back
+ * where it was, the stream's timeline moved (a pause, a restart) and the round is repeated
+ * once. Then the offsets beyond [TOLERANCE_MS] are written as latencies, read back, and
+ * verified by a second round of turns; a correction that fails its verify is put back. If the
+ * reference is not found, nothing is measured and the run ends: there is no other run behind
+ * this one.
+ *
+ * **Per speaker, from what the runs remember ([AlignmentMemory]).** A speaker with a record at
+ * the latency it has now is KNOWN: its turn is a check of [KNOWN_COUNT] probes at its
+ * remembered tier where its record puts it. Within [HOLD_MS] it is left as it is; beyond, it is
+ * written and verified. Not heard there, it gets a full turn. Every other speaker is NEW: its
+ * latency goes to 0 before its turn, and its first probe is the last tier at its loudest, the
+ * one every speaker of the rig passed. A record is against the reference as it played, so a
+ * new reference makes every speaker new. A known speaker whose arrival moves from run to run
+ * is reported "drifting, about N ms a minute" ([SpeakerRecord.driftMsPerMin]).
+ *
+ * **A turn.** The mixer plays probes all the time, about [ProbeSignal.MIN_GAP_MS] to
+ * [ProbeSignal.MAX_GAP_MS] apart. What is heard now entered the stream a second or more ago,
+ * so a turn counts the probes that ARRIVE while its speaker is the one unmuted, whenever they
+ * were written. It walks the ladder from where it starts (two probes not found: the level goes
+ * up, then the next tier) and ends when [AGREE_COUNT] arrivals agree within [AGREE_MS].
+ *
+ * **Where to look.** The lag is not known before the first turn (the server's buffer, the
+ * ring before it, the output path), and the room where it could be holds several probes of
+ * the same kind. So a turn first adds up, over its probes, how strongly each lag answers; the
+ * gaps are random, so only the true lag answers for every probe. Once [LOCK_COUNT] arrivals
+ * agree there, the lag is locked: the rest are looked for at that lag alone, and only a turn
+ * with a locked lag has found its speaker.
+ *
+ * **A second look.** At the end of a round every new target that was found is heard again, at
+ * its lag, for [KNOWN_COUNT] probes. A speaker whose place moved more than
+ * [UNSTABLE_SPREAD_MS] between its two looks drifts from turn to turn (Guer on the OPPO, rig
+ * 2026-12-10: 2 ms inside a turn, 10 ms between turns) and gets no latency.
+ *
+ * **Volume.** From the start of the run to its end, every phone (not a browser) is asked to
+ * raise its media volume to the ceiling the host gives, with one lease; it is given back at
+ * the end. The phone decides ([OsVolumeBoost]): one at volume 0 stays there, and one is never
+ * made quieter. The host can switch the raise off.
+ *
+ * Volume is not balanced here: a probe above 12 kHz says nothing about how loud a speaker is
+ * to people.
+ */
+class UltrasoundCalibrator(
+    private val mixer: ProbeMixer,
+    /** Opens the microphone for the length of the run, or null if it cannot. */
+    private val openCapture: () -> CaptureStream?,
+    private val control: CalibrationControl,
+    /** The server's latency per client id. Null skips the read-back of every write. */
+    private val readLatencies: (suspend () -> Map<String, Int>)? = null,
+    /** Holds the latencies and mutes of before the run while it goes on: see
+     *  [CalibrationJournal]. A run mutes all speakers but one, all the time. */
+    private val journal: CalibrationJournal? = null,
+    /** What the runs learned per speaker: see the class comment. */
+    private val memory: AlignmentMemory? = null,
+    /** Gets each correction that passed its verify. */
+    private val history: CalibrationHistory? = null,
+    private val runLog: CalibrationLog? = null,
+    /**
+     * Asks the phones named (client id to percent) to raise their media volume for the lease
+     * in ms; an empty map puts it back. See [OsVolumeBoost], which never raises a phone its
+     * user has at 0. Null: no volume is raised.
+     */
+    private val publishOsBoost: (suspend (targets: Map<String, Int>, leaseMs: Long) -> Unit)? = null,
+    /** The switch: false leaves every phone's volume as it is. */
+    private val raiseVolumes: Boolean = true,
+    /** The media volume every phone is asked for during the run, in percent. */
+    private val boostCeilingPercent: Int = DEFAULT_BOOST_CEILING_PERCENT,
+    /** Wall clock ms, for the time of a record and the drift. */
+    private val clock: () -> Long = System::currentTimeMillis,
+    /** Of the gaps between the probes. Logged, so that a run can be replayed. */
+    private val seed: Long = System.nanoTime(),
+) {
+
+    enum class Outcome {
+        /** Every target is aligned or was corrected. */
+        CALIBRATED,
+
+        /** At least one target is aligned or was corrected, and the rest were left out with
+         *  nothing written: unstable, not found, lost. [state] names them. */
+        PARTLY,
+
+        /** No target is aligned, a latency that was written did not hold, or the reference
+         *  was not found. [state] says why. */
+        FAILED,
+    }
+
+    /** What a run found for one target. */
+    sealed class Verdict {
+        /**
+         * Within [TOLERANCE_MS] of the reference; nothing written. Or [held]: a known speaker
+         * beyond it and within [HOLD_MS], left as it is. [checked]: a known speaker, heard
+         * with [KNOWN_COUNT] probes where its record put it.
+         */
+        data class Aligned(val offsetMs: Double, val held: Boolean = false, val checked: Boolean = false) : Verdict()
+
+        /** [latencyMs] was written, read back, and verified to [residualMs]. */
+        data class Corrected(val latencyMs: Int, val residualMs: Double) : Verdict()
+
+        /** No trim can align it: its own arrivals spread more than [UNSTABLE_SPREAD_MS], or
+         *  ([betweenLooks]) its two looks in one round lie that far apart. Nothing written. */
+        data class Unstable(val spreadMs: Double, val betweenLooks: Boolean = false) : Verdict()
+
+        /** No tier gave enough accepted arrivals: the speaker or the microphone passes
+         *  nothing above 12 kHz, or it is too quiet or too far. Nothing written. */
+        data object NotFound : Verdict()
+
+        /** Found in its turn and not heard again at the end of the round. Nothing written. */
+        data object Lost : Verdict()
+
+        /** A latency was written and did not hold or did not verify; it was put back. */
+        data class Failed(val reason: String) : Verdict()
+    }
+
+    private val _state = MutableStateFlow<State>(State.Idle)
+    val state = _state.asStateFlow()
+
+    private val _verdicts = LinkedHashMap<String, Verdict>()
+
+    /** The last run's verdict per target id, in the order of the turns. */
+    val verdicts: Map<String, Verdict> get() = _verdicts
+
+    private val _drifts = LinkedHashMap<String, Double>()
+
+    /** The targets of the last run that drift, in ms a minute (later positive). */
+    val drifts: Map<String, Double> get() = _drifts
+
+    /** Latencies this run wrote and has neither kept nor put back: client id to the value of
+     *  before the run. Whatever ends the run puts these back. */
+    private val unsettled = LinkedHashMap<String, Int>()
+
+    private data class Program(val tier: ProbeSignal.Tier, val levelDbfs: Int) {
+        /** The next step down the ladder, or null after the last. */
+        fun next(): Program? = if (levelDbfs < tier.maxLevelDbfs) {
+            Program(tier, tier.maxLevelDbfs)
+        } else {
+            tier.next()?.let { Program(it, it.startLevelDbfs) }
+        }
+    }
+
+    /**
+     * The accepted arrivals of one turn, as lags in samples, and what was playing last.
+     * Not [steady]: the arrivals never gave [LOCK_COUNT] that agree, so they say that the
+     * speaker is there and moves, and no more. Not [any]: no probe of the turn was accepted.
+     * [checked]: a known speaker's check, [KNOWN_COUNT] arrivals that agree.
+     */
+    private class Heard(
+        val lags: List<Int>,
+        val program: Program,
+        val steady: Boolean = true,
+        val any: Boolean = true,
+        val checked: Boolean = false,
+    ) {
+        val median: Double get() = median(lags)
+        val spread: Int get() = lags.max() - lags.min()
+    }
+
+    private class CaptureEnded : Exception()
+
+    private class Run(
+        val capture: CaptureStream,
+        /** As the run measures them: a new speaker's latency is 0 once it was written. */
+        var clients: List<CalClient>,
+        /** Client id to its record, for the known speakers. */
+        val known: Map<String, SpeakerRecord>,
+    ) {
+        val rate = capture.sampleRate
+        val detector = ProbeDetector(rate)
+        val probes = ArrayList<ProbeMixer.Probe>()
+        val muted = clients.associate { it.id to false }.toMutableMap()
+
+        /** The latency of each client before the run. */
+        val before = clients.associate { it.id to it.latencyMs }
+
+        /** The new speakers whose latency was written to 0, and the capture index from which
+         *  that is heard. */
+        var zeroed = emptySet<String>()
+        var zeroHeardFrom = 0
+
+        /** The phones asked to raise their volume, the capture index of the last lease, and
+         *  from where the louder volume is heard. */
+        var raised = emptyMap<String, Int>()
+        var leasedAt = 0
+        var raisedFrom = 0
+
+        /** Capture index of stream frame 0, as the clocks have it; exact enough to say where
+         *  a lag can be, and the same for every probe, which is all a lag needs. */
+        var anchor = 0L
+
+        fun ms(ms: Int) = ms * rate / 1000
+
+        fun ms(ms: Double) = (ms * rate / 1000).roundToInt()
+
+        fun toMs(samples: Double) = samples * 1000 / rate
+
+        /** Capture index at which [probe] would arrive with a lag of 0. */
+        fun zero(probe: ProbeMixer.Probe) = (anchor + probe.startFrame).toInt()
+
+        fun probe(seq: Int) = probes[seq - probes[0].seq]
+    }
+
+    /** What one turn knows about the probes of one generation. */
+    private class Evidence(val generation: Int, val program: Program, var lock: Int?) {
+        /** Probe seq to how strongly each lag bin answers, before a lag is locked. */
+        val profiles = LinkedHashMap<Int, FloatArray>()
+
+        /** Probe seq to its accepted lag, or null if it was looked for and not accepted. */
+        val lags = TreeMap<Int, Int?>()
+        var center = -1
+
+        fun accepted() = lags.values.filterNotNull()
+    }
+
+    init {
+        require(mixer.sampleRate == MicCapture.SAMPLE_RATE) {
+            "the probes are detected at the capture's rate, ${MicCapture.SAMPLE_RATE} Hz"
+        }
+    }
+
+    /**
+     * Calibrates [connectedClients]: the first is the reference, whose latency is changed only
+     * to 0 when it is new. Muted targets are left alone. On every way out, the mutes and the
+     * phones' volumes are as before.
+     */
+    suspend fun calibrate(connectedClients: List<CalClient>): Outcome {
+        val present = connectedClients.filterNot { it.id.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
+        val reference = present.firstOrNull() ?: return refuse("no connected client")
+        if (reference.muted) {
+            return refuse(
+                "the reference speaker ${reference.name} is muted: everything is measured " +
+                    "against it, so unmute it and run again",
+            )
+        }
+        val targets = present.drop(1).filterNot { it.muted }
+        val skipped = present.drop(1).filter { it.muted }
+        val note = if (skipped.isEmpty()) "" else "; skipped (muted): " + skipped.joinToString { it.name }
+        if (targets.isEmpty()) {
+            return refuse("no unmuted speaker to calibrate against ${reference.name}$note")
+        }
+        val clients = listOf(reference) + targets
+
+        // A record holds at the latency it was made with. Each is against the reference as it
+        // played, so without the reference's own every speaker is new.
+        fun record(client: CalClient) = memory?.record(client.id)?.takeIf { it.latencyMs == client.latencyMs }
+        val known = if (record(reference) == null) {
+            emptyMap()
+        } else {
+            clients.mapNotNull { client -> record(client)?.let { client.id to it } }.toMap()
+        }
+        runLog.i(
+            TAG,
+            "ultrasound run starts (seed $seed), reference first: " +
+                clients.joinToString { "${it.name} ${it.latencyMs}ms ${if (it.id in known) "known" else "new"}" } +
+                note,
+        )
+        _verdicts.clear()
+        _drifts.clear()
+        unsettled.clear()
+        // The first write of a run is a mute. Without the journal, a process death in a turn
+        // would leave the room muted but for one speaker.
+        if (journal != null && !journal.save(
+                clients.associate { it.id to ClientSnapshot(it.latencyMs, it.volumePercent, it.muted) },
+            )
+        ) {
+            return refuse("could not journal the state before the run: not started, to stay crash-safe")
+        }
+        val capture = openCapture()
+        if (capture == null) {
+            journal?.clear()
+            return refuse("the microphone could not be opened")
+        }
+        val run = Run(capture, clients, known)
+        var outcome = Outcome.FAILED
+        var cancelled = false
+        try {
+            mixer.start(seed)
+            raise(run)
+            zero(run, clients.filter { it.id !in known && it.latencyMs != 0 })
+            outcome = measure(run, note)
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
+        } catch (_: CaptureEnded) {
+            fail("the microphone stopped during the run; latencies are as before it")
+        } finally {
+            mixer.stop()
+            capture.close()
+            withContext(NonCancellable) {
+                // Down before the unmutes: never every speaker at once at the raised volume. A
+                // phone applies the lease's end about 0.1 s after it is published (rig,
+                // 2026-12-10); an unmute is heard 0.3 s or more after it is sent.
+                if (run.raised.isNotEmpty()) {
+                    publishOsBoost?.invoke(emptyMap(), 0)
+                    delay(BOOST_RELEASE_MS)
+                }
+                if (cancelled) {
+                    // As [SyncCalibrator]'s cancelled run: a write that has to wait is where a
+                    // cancelled coroutine stops, so every client is written back blindly.
+                    runLog.w(TAG, "run cancelled: ${clients.size} client(s) go back to their pre-run state")
+                    clients.forEach {
+                        control.sendSetLatency(it.id, it.latencyMs)
+                        control.sendSetVolume(it.id, muted = false, percent = it.volumePercent)
+                    }
+                    journal?.clear()
+                    fail("stopped; latencies and volumes are as before the run")
+                } else {
+                    unsettled.forEach { (id, before) -> control.sendSetLatency(id, before) }
+                    solo(run, null)
+                    journal?.clear()
+                }
+            }
+        }
+        return outcome
+    }
+
+    /** Asks every phone of the run for the ceiling, unless the switch is off. */
+    private suspend fun raise(run: Run) {
+        val publish = publishOsBoost?.takeIf { raiseVolumes } ?: return
+        val phones = run.clients.filterNot { it.id.startsWith(SyncCalibrator.WEB_CLIENT_PREFIX) }
+            .associate { it.id to boostCeilingPercent }
+        if (phones.isEmpty()) return
+        progress("every phone's volume goes up to $boostCeilingPercent % for the run (a phone at 0 stays at 0)")
+        // Recorded before the publish: whatever the publish does, the run's end takes it back.
+        run.raised = phones
+        run.leasedAt = run.capture.available()
+        run.raisedFrom = run.leasedAt + run.ms(BOOST_SETTLE_MS)
+        publish(phones, BOOST_LEASE_MS)
+    }
+
+    /** Renews the lease once it is [BOOST_RENEW_MS] old. Called while the run waits and
+     *  listens, so no stretch of the run outlives a lease. */
+    private suspend fun renew(run: Run) {
+        if (run.raised.isEmpty()) return
+        val now = run.capture.available()
+        if (now - run.leasedAt < run.ms(BOOST_RENEW_MS)) return
+        publishOsBoost?.invoke(run.raised, BOOST_LEASE_MS)
+        run.leasedAt = now
+    }
+
+    /**
+     * Writes latency 0 for [fresh], the new speakers that have another, and reads it back. They
+     * are measured from there; one that gets no latency of its own goes back to its value of
+     * before the run at the end.
+     */
+    private suspend fun zero(run: Run, fresh: List<CalClient>) {
+        if (fresh.isEmpty()) return
+        fresh.forEach { unsettled[it.id] = it.latencyMs }
+        progress("new, so from latency 0: " + fresh.joinToString { "${it.name} ${it.latencyMs} -> 0 ms" })
+        val stuck = settle(fresh.associate { it.id to 0 })
+        run.zeroed = fresh.map { it.id }.toSet() - stuck
+        run.zeroHeardFrom = run.capture.available() + run.ms(LATENCY_SETTLE_MS.toInt())
+        run.clients = run.clients.map { if (it.id in run.zeroed) it.copy(latencyMs = 0) else it }
+    }
+
+    private suspend fun measure(run: Run, note: String): Outcome {
+        while (run.capture.available() == 0) {
+            if (run.capture.ended) throw CaptureEnded()
+            delay(POLL_MS)
+        }
+        val reference = run.clients.first()
+        val targets = run.clients.drop(1)
+        val half = run.ms(SEARCH_HALF_MS)
+        var referenceHeard: Heard? = null
+        var targetsHeard = emptyList<Pair<CalClient, Heard>>()
+        var looks = emptyMap<String, Heard>()
+        for (attempt in 1..ROUNDS) {
+            val first = find(run, reference, 0, run.ms(FIRST_LAG_MS))
+            if (first.lags.size < MIN_ARRIVALS) {
+                fail(
+                    when {
+                        attempt > 1 ->
+                            "${reference.name}, the reference, was found in the first round and not in the second"
+
+                        run.probes.isEmpty() ->
+                            "no probe entered the stream: the broadcast is not running; nothing written"
+
+                        else ->
+                            "no probe of ${reference.name}, the reference, was found (${first.lags.size} " +
+                                "arrival(s) on ${first.program.tier} at ${first.program.levelDbfs} dBFS): " +
+                                "this phone's speaker or its microphone passes nothing above 12 kHz, or it " +
+                                "is too quiet; nothing written"
+                    },
+                )
+                return Outcome.FAILED
+            }
+            if (!first.steady || run.toMs(first.spread.toDouble()) > UNSTABLE_SPREAD_MS) {
+                fail(
+                    "${reference.name}, the reference, is unstable: its arrivals spread " +
+                        "${fmt(run.toMs(first.spread.toDouble()))} ms; nothing written",
+                )
+                return Outcome.FAILED
+            }
+            val center = first.median.roundToInt()
+            targetsHeard = targets.map {
+                it to (
+                    check(run, it, center)
+                        ?: find(run, it, maxOf(center - run.ms(TARGET_EARLY_MS), 0), center + run.ms(TARGET_LATE_MS))
+                    )
+            }
+            looks = targetsHeard.filter { !it.second.checked && placed(run, it.second) }.associate { (target, heard) ->
+                val lag = heard.median.roundToInt()
+                target.id to turn(run, target, heard.program, false, lag - half, lag + half, lag, KNOWN_COUNT)
+            }
+            val again = turn(run, reference, first.program, false, center - half, center + half, center, KNOWN_COUNT)
+            if (again.lags.size >= KNOWN_COUNT && abs(again.median - first.median) <= run.ms(TIMELINE_MS)) {
+                referenceHeard = Heard(first.lags + again.lags, first.program)
+                break
+            }
+            runLog.w(
+                TAG,
+                "round $attempt: ${reference.name} did not come back where it was " +
+                    "(${again.lags.size} arrival(s)): the stream's timeline moved",
+            )
+        }
+        if (referenceHeard == null) {
+            fail(
+                "the stream's timeline moved in both rounds (a pause, a seek or a restart of " +
+                    "the broadcast?); nothing written",
+            )
+            return Outcome.FAILED
+        }
+
+        val corrections = LinkedHashMap<String, Int>()
+        val toCorrect = ArrayList<Pair<CalClient, Heard>>()
+        val offsets = HashMap<String, Double>()
+        for ((target, heard) in targetsHeard) {
+            if (heard.checked) {
+                val offsetMs = run.toMs(heard.median - referenceHeard.median)
+                offsets[target.id] = offsetMs
+                runLog.i(
+                    TAG,
+                    "${target.name}: checked, ${heard.lags.size} arrival(s) on ${heard.program.tier} " +
+                        "where its record put it, offset ${fmt(offsetMs)} ms",
+                )
+                when {
+                    abs(offsetMs) <= TOLERANCE_MS -> _verdicts[target.id] = Verdict.Aligned(offsetMs, checked = true)
+
+                    abs(offsetMs) <= HOLD_MS ->
+                        _verdicts[target.id] = Verdict.Aligned(offsetMs, held = true, checked = true)
+
+                    else -> {
+                        corrections[target.id] = target.latencyMs + offsetMs.roundToInt()
+                        toCorrect += target to heard
+                    }
+                }
+                continue
+            }
+            if (heard.lags.size < MIN_ARRIVALS) {
+                _verdicts[target.id] = Verdict.NotFound
+                continue
+            }
+            val spreadMs = run.toMs(heard.spread.toDouble())
+            val again = looks[target.id]
+            val both = if (again != null && again.lags.size >= KNOWN_COUNT) Heard(heard.lags + again.lags, heard.program) else heard
+            val offsetMs = run.toMs(both.median - referenceHeard.median)
+            offsets[target.id] = offsetMs
+            val movedMs = if (both === heard) null else run.toMs(abs(again!!.median - heard.median))
+            runLog.i(
+                TAG,
+                "${target.name}: ${heard.lags.size} arrival(s) on ${heard.program.tier}, offset " +
+                    "${fmt(offsetMs)} ms, spread ${fmt(spreadMs)} ms" +
+                    (movedMs?.let { ", second look ${fmt(it)} ms away" } ?: ""),
+            )
+            when {
+                !placed(run, heard) -> _verdicts[target.id] = Verdict.Unstable(spreadMs)
+
+                movedMs == null -> _verdicts[target.id] = Verdict.Lost
+
+                movedMs > UNSTABLE_SPREAD_MS ->
+                    _verdicts[target.id] = Verdict.Unstable(movedMs, betweenLooks = true)
+
+                abs(offsetMs) <= TOLERANCE_MS -> _verdicts[target.id] = Verdict.Aligned(offsetMs)
+
+                else -> {
+                    // A later arrival is made earlier by a larger latency.
+                    corrections[target.id] = target.latencyMs + offsetMs.roundToInt()
+                    toCorrect += target to both
+                }
+            }
+        }
+        if (corrections.isNotEmpty()) correct(run, reference, referenceHeard, toCorrect, corrections)
+
+        val good = _verdicts.values.count { it is Verdict.Aligned || it is Verdict.Corrected }
+        // A new reference keeps its 0 when a target was aligned against it.
+        if (good > 0) unsettled -= reference.id
+        remember(run, reference, referenceHeard, targetsHeard, offsets)
+        val outcome = when {
+            good == _verdicts.size -> Outcome.CALIBRATED
+            good > 0 && _verdicts.values.none { it is Verdict.Failed } -> Outcome.PARTLY
+            else -> Outcome.FAILED
+        }
+        val summary = targets.joinToString("; ") { describe(run, it, _verdicts.getValue(it.id)) } + note
+        when (outcome) {
+            Outcome.CALIBRATED -> {
+                runLog.i(TAG, "done: $summary")
+                _state.value = State.Done(summary)
+            }
+
+            Outcome.PARTLY -> {
+                runLog.i(TAG, "partly: $summary")
+                _state.value = State.Partly(summary)
+            }
+
+            Outcome.FAILED -> {
+                runLog.i(TAG, "failed: $summary")
+                _state.value = State.Failed(summary)
+            }
+        }
+        return outcome
+    }
+
+    /**
+     * What this run leaves in the memory. The reference and every target aligned or corrected
+     * get a record at the latency they keep, which also says whether they drift; a target that
+     * moved, was lost or whose write failed loses its record; one not found keeps it.
+     */
+    private fun remember(
+        run: Run,
+        reference: CalClient,
+        referenceHeard: Heard,
+        targetsHeard: List<Pair<CalClient, Heard>>,
+        offsets: Map<String, Double>,
+    ) {
+        val now = clock()
+        val memory = memory
+        if (memory != null && reference.id !in unsettled) {
+            val program = referenceHeard.program
+            memory.remember(
+                reference.id,
+                SpeakerRecord.measured(run.known[reference.id], reference.latencyMs, program.tier, program.levelDbfs, 0.0, now),
+            )
+        }
+        for ((target, heard) in targetsHeard) {
+            val (latency, offsetMs) = when (val verdict = _verdicts.getValue(target.id)) {
+                is Verdict.Aligned -> {
+                    unsettled -= target.id // a new speaker aligned at latency 0 keeps it
+                    target.latencyMs to offsets.getValue(target.id)
+                }
+
+                is Verdict.Corrected -> verdict.latencyMs to verdict.residualMs
+
+                Verdict.NotFound -> continue
+
+                else -> {
+                    memory?.forget(target.id)
+                    continue
+                }
+            }
+            val record = SpeakerRecord.measured(
+                run.known[target.id],
+                latency,
+                heard.program.tier,
+                heard.program.levelDbfs,
+                offsetMs,
+                now,
+            )
+            memory?.remember(target.id, record)
+            record.driftMsPerMin?.takeIf { record.drifting }?.let { _drifts[target.id] = it }
+        }
+    }
+
+    /** True for a turn that found its speaker at one place: enough arrivals, a locked lag,
+     *  and a spread within [UNSTABLE_SPREAD_MS]. */
+    private fun placed(run: Run, heard: Heard) = heard.lags.size >= MIN_ARRIVALS &&
+        heard.steady &&
+        run.toMs(heard.spread.toDouble()) <= UNSTABLE_SPREAD_MS
+
+    /** The turn that looks for [client] down its ladder, from its remembered program or, for a
+     *  new speaker, from the first contact's. */
+    private suspend fun find(run: Run, client: CalClient, lagFrom: Int, lagUntil: Int): Heard {
+        val start = run.known[client.id]?.let { Program(it.tier, it.levelDbfs) } ?: FIRST_CONTACT
+        return turn(run, client, start, true, lagFrom, lagUntil, null, AGREE_COUNT)
+    }
+
+    /**
+     * A known speaker's check: [KNOWN_COUNT] probes of its remembered program, looked for where
+     * its record puts it against the reference's lag [center]. Null for a new speaker, and for
+     * one not heard there, which then gets a full turn.
+     */
+    private suspend fun check(run: Run, target: CalClient, center: Int): Heard? {
+        val record = run.known[target.id] ?: return null
+        val lag = center + run.ms(record.offsetMs)
+        val half = run.ms(SEARCH_HALF_MS)
+        val program = Program(record.tier, record.levelDbfs)
+        val heard = turn(run, target, program, false, lag - half, lag + half, lag, KNOWN_COUNT)
+        agreeing(heard.lags, KNOWN_COUNT, run.ms(AGREE_MS))?.let { return Heard(it, program, checked = true) }
+        progress("${target.name}: not where its record puts it, so a full turn")
+        return null
+    }
+
+    /** Writes [corrections] (client id to new latency), reads them back, verifies them by a
+     *  round of turns at the lags they should now have, and puts back what failed. */
+    private suspend fun correct(
+        run: Run,
+        reference: CalClient,
+        referenceHeard: Heard,
+        targetsHeard: List<Pair<CalClient, Heard>>,
+        corrections: Map<String, Int>,
+    ) {
+        val corrected = targetsHeard.filter { it.first.id in corrections }
+        corrected.forEach { (target, _) -> unsettled.putIfAbsent(target.id, target.latencyMs) }
+        progress("writing: " + corrected.joinToString { "${it.first.name} ${corrections[it.first.id]}ms" })
+        val lost = settle(corrections)
+        val failed = LinkedHashMap<CalClient, String>()
+        corrected.filter { it.first.id in lost }.forEach { (target, _) ->
+            failed[target] = "its latency write did not hold (not connected?)"
+        }
+        val toVerify = corrected.filterNot { it.first.id in lost }
+        if (toVerify.isNotEmpty()) {
+            progress("waiting ${LATENCY_SETTLE_MS / 1000}s for the new latencies to be heard")
+            delay(LATENCY_SETTLE_MS)
+            val half = run.ms(SEARCH_HALF_MS)
+            suspend fun at(client: CalClient, program: Program, lag: Int) = turn(run, client, program, false, lag - half, lag + half, lag, KNOWN_COUNT)
+
+            val center = referenceHeard.median.roundToInt()
+            val before = at(reference, referenceHeard.program, center)
+            val seen = toVerify.map { (target, heard) ->
+                val shift = run.ms(corrections.getValue(target.id) - target.latencyMs)
+                target to at(target, heard.program, heard.median.roundToInt() - shift)
+            }
+            val after = at(reference, referenceHeard.program, center)
+            val referenceHeld = before.lags.size >= KNOWN_COUNT &&
+                after.lags.size >= KNOWN_COUNT &&
+                abs(before.median - after.median) <= run.ms(TIMELINE_MS)
+            for ((target, heard) in seen) {
+                if (!referenceHeld) {
+                    failed[target] = "the verify round did not find the reference twice at one place"
+                } else if (heard.lags.size < KNOWN_COUNT) {
+                    failed[target] = "the verify round did not find it where its new latency puts it"
+                } else {
+                    val residualMs = run.toMs(heard.median - median(before.lags + after.lags))
+                    if (abs(residualMs) <= TOLERANCE_MS) {
+                        val latency = corrections.getValue(target.id)
+                        _verdicts[target.id] = Verdict.Corrected(latency, residualMs)
+                        unsettled -= target.id
+                        history?.record(target.id, latency - run.before.getValue(target.id), latency)
+                    } else {
+                        failed[target] = "after the write it was still ${fmt(residualMs)} ms off"
+                    }
+                }
+            }
+        }
+        if (failed.isEmpty()) return
+        runLog.w(TAG, "putting back: " + failed.entries.joinToString { "${it.key.name} (${it.value})" })
+        val stuck = settle(failed.keys.associate { it.id to run.before.getValue(it.id) })
+        for ((target, reason) in failed) {
+            unsettled -= target.id
+            val before = run.before.getValue(target.id)
+            _verdicts[target.id] = Verdict.Failed(
+                if (target.id in stuck) {
+                    "$reason; and the latency of before, $before ms, did not read back"
+                } else {
+                    "$reason; its latency is $before ms as before"
+                },
+            )
+        }
+    }
+
+    /**
+     * One turn: [active] alone is unmuted and its arrivals are collected until [needed] agree,
+     * the ladder ends, or the time is up. Lags are looked for from [lagFrom] until [lagUntil]
+     * (samples); [lock] is the lag itself where it is known. A turn begins once the raised
+     * volumes, and a new speaker's latency 0, can be heard.
+     */
+    private suspend fun turn(
+        run: Run,
+        active: CalClient,
+        start: Program,
+        ladder: Boolean,
+        lagFrom: Int,
+        lagUntil: Int,
+        lock: Int?,
+        needed: Int,
+    ): Heard {
+        val wasMuted = run.muted.getValue(active.id)
+        solo(run, active)
+        val ready = if (active.id in run.zeroed) maxOf(run.raisedFrom, run.zeroHeardFrom) else run.raisedFrom
+        val wait = ready - run.capture.available()
+        if (wait > 0) {
+            progress("${active.name}: waiting ${fmt(run.toMs(wait.toDouble()) / 1000)} s for the new volume or latency to be heard")
+            while (run.capture.available() < ready) {
+                if (run.capture.ended) throw CaptureEnded()
+                renew(run)
+                delay(POLL_MS)
+            }
+        }
+        return collect(run, active, wasMuted, start, ladder, lagFrom, lagUntil, lock, needed)
+    }
+
+    private suspend fun collect(
+        run: Run,
+        active: CalClient,
+        wasMuted: Boolean,
+        start: Program,
+        ladder: Boolean,
+        lagFrom: Int,
+        lagUntil: Int,
+        lock: Int?,
+        needed: Int,
+    ): Heard {
+        val turnStart = run.capture.available()
+        run.capture.forget(turnStart)
+        // The speaker of the last turn is silent within 0.3 s of its mute; this one is heard
+        // 0.3 to 1.5 s after its unmute (rig, 2026-12-09). Nothing before `settled` is this
+        // speaker for certain, and a probe that is missing before `graced` may only be early.
+        val settled = turnStart + run.ms(TURN_SETTLE_MS)
+        val graced = turnStart + run.ms(if (wasMuted) UNMUTE_GRACE_MS else TURN_SETTLE_MS)
+        val limit = run.ms(TURN_MS) + lagUntil - lagFrom
+        // While `resume` is set, the turn is asking whether the speaker is there at all, with
+        // the probe that is heard most widely; `resume` is where the ladder goes on if it is.
+        val ask = FIRST_CONTACT
+        var resume: Program? = null
+        var asked = false
+        var any = false
+        var evidence = Evidence(mixer.play(start.tier, start.levelDbfs), start, lock)
+        var stepStart = turnStart
+        progress("${active.name}: listening for ${start.tier} at ${start.levelDbfs} dBFS")
+        while (true) {
+            delay(POLL_MS)
+            if (run.capture.ended) throw CaptureEnded()
+            renew(run)
+            while (true) {
+                val probe = mixer.poll() ?: break
+                if (run.probes.isEmpty()) {
+                    val written = (probe.writtenNanos - run.capture.firstSampleNanos) * run.rate / 1_000_000_000
+                    run.anchor = written - probe.startFrame
+                }
+                run.probes += probe
+            }
+            evaluate(run, evidence, turnStart, settled, lagFrom, lagUntil)
+            val accepted = evidence.accepted()
+            if (accepted.isNotEmpty()) any = true
+            if (agree(accepted, needed, run.ms(AGREE_MS))) break
+            if (evidence.lock == null && accepted.size >= UNSTEADY_COUNT) break
+            val now = run.capture.available()
+            val back = resume
+            if (back != null && accepted.isNotEmpty()) {
+                resume = null
+                progress("${active.name}: it is there, trying ${back.tier} at ${back.levelDbfs} dBFS")
+                evidence = Evidence(mixer.play(back.tier, back.levelDbfs), back, lock)
+                stepStart = now
+            } else if (ladder && stepDue(run, evidence, graced, lagFrom)) {
+                if (back != null) break // silent on the probe every speaker passes
+                val next = evidence.program.next() ?: break
+                // The first tier at both levels heard nothing at all: a speaker that is
+                // silent (a phone at volume 0) would cost the whole ladder. Ask once.
+                if (!any && !asked && next.tier != start.tier) {
+                    asked = true
+                    resume = next
+                    progress("${active.name}: nothing heard, asking with ${ask.tier} at ${ask.levelDbfs} dBFS")
+                    evidence = Evidence(mixer.play(ask.tier, ask.levelDbfs), ask, lock)
+                } else {
+                    progress("${active.name}: not found, trying ${next.tier} at ${next.levelDbfs} dBFS")
+                    evidence = Evidence(mixer.play(next.tier, next.levelDbfs), next, lock)
+                }
+                stepStart = now
+            } else if (now - stepStart > limit) {
+                break
+            }
+        }
+        val accepted = evidence.accepted()
+        return when {
+            evidence.lock != null -> Heard(accepted, evidence.program)
+            accepted.size >= MIN_ARRIVALS -> Heard(accepted, evidence.program, steady = false)
+            else -> Heard(emptyList(), evidence.program, any = any)
+        }
+    }
+
+    /** Looks for the probes of [e] that the capture now covers. */
+    private fun evaluate(run: Run, e: Evidence, turnStart: Int, settled: Int, lagFrom: Int, lagUntil: Int) {
+        val template = run.detector.template(e.program.tier)
+        val reach = template.samples.size + run.ms(ProbeDetector.FILTER_EDGE_MS)
+        val half = run.ms(SEARCH_HALF_MS)
+        val available = run.capture.available()
+        val mine = run.probes.filter { it.generation == e.generation }
+        if (e.lock == null) {
+            var grew = false
+            for (probe in mine) {
+                if (probe.seq in e.profiles) continue
+                val zero = run.zero(probe)
+                if (zero + lagUntil <= settled) continue // heard before the turn
+                if (zero + lagUntil + reach > available) break
+                e.profiles[probe.seq] = profile(run, template, zero, lagFrom, lagUntil, turnStart, settled)
+                grew = true
+            }
+            if (!grew) return
+            val center = lagFrom + strongestBin(e.profiles.values) * run.ms(BIN_MS) + run.ms(BIN_MS) / 2
+            if (center != e.center) {
+                e.center = center
+                e.lags.clear()
+            }
+            for (seq in e.profiles.keys) {
+                if (seq !in e.lags) e.lags[seq] = listen(run, run.probe(seq), template, center, settled)
+            }
+            val hits = agreeing(e.accepted(), LOCK_COUNT, run.ms(AGREE_MS)) ?: return
+            e.lock = median(hits).roundToInt()
+        }
+        val lock = e.lock ?: return
+        for (probe in mine) {
+            if (probe.seq in e.lags) continue
+            val zero = run.zero(probe)
+            if (zero + lock + half <= settled) continue
+            if (zero + lock + half + reach > available) break
+            e.lags[probe.seq] = listen(run, probe, template, lock, settled)
+        }
+    }
+
+    /**
+     * How strongly each lag from [lagFrom] until [lagUntil] answers for the probe whose lag 0
+     * is at [zero]: the matched filter's envelope, its highest value per bin of [BIN_MS],
+     * against the probe's highest. What arrived before [settled] counts as nothing.
+     */
+    private fun profile(
+        run: Run,
+        template: ProbeDetector.Template,
+        zero: Int,
+        lagFrom: Int,
+        lagUntil: Int,
+        turnStart: Int,
+        settled: Int,
+    ): FloatArray {
+        val bin = run.ms(BIN_MS)
+        val bins = FloatArray((lagUntil - lagFrom + bin - 1) / bin)
+        val edge = run.ms(ProbeDetector.FILTER_EDGE_MS)
+        val first = maxOf(zero + lagFrom, settled)
+        val last = zero + lagUntil
+        if (first >= last) return bins
+        val regionFrom = maxOf(first - edge, turnStart)
+        val region = run.capture.read(regionFrom, last + template.samples.size + edge)
+        val envelope = run.detector.envelope(region, 0, region.size, template, last - regionFrom)
+        var top = 0f
+        for (index in first until last) {
+            val value = envelope[index - regionFrom].toFloat()
+            val at = (index - zero - lagFrom) / bin
+            if (value > bins[at]) bins[at] = value
+            if (value > top) top = value
+        }
+        if (top > 0f) for (i in bins.indices) bins[i] /= top
+        return bins
+    }
+
+    /** The bin most probes answer in. A probe counts for a bin and its two neighbours, so
+     *  that arrivals a few ms apart (a speaker that does not hold still) still add up. */
+    private fun strongestBin(profiles: Collection<FloatArray>): Int {
+        val size = profiles.first().size
+        var best = 0
+        var bestSum = -1f
+        for (bin in 0 until size) {
+            var sum = 0f
+            for (profile in profiles) {
+                var value = profile[bin]
+                if (bin > 0 && profile[bin - 1] > value) value = profile[bin - 1]
+                if (bin < size - 1 && profile[bin + 1] > value) value = profile[bin + 1]
+                sum += value
+            }
+            if (sum > bestSum) {
+                bestSum = sum
+                best = bin
+            }
+        }
+        return best
+    }
+
+    /** The accepted lag of [probe] within [SEARCH_HALF_MS] of [center], or null. One log
+     *  line per probe: its tier, level and margin are what a question about a run needs. */
+    private fun listen(
+        run: Run,
+        probe: ProbeMixer.Probe,
+        template: ProbeDetector.Template,
+        center: Int,
+        settled: Int,
+    ): Int? {
+        val zero = run.zero(probe)
+        val half = run.ms(SEARCH_HALF_MS)
+        val from = maxOf(zero + center - half, settled)
+        val until = zero + center + half
+        val regionFrom =
+            maxOf(from - run.ms(ProbeDetector.PRE_ARRIVAL_MS + ProbeDetector.FILTER_EDGE_MS), 0)
+        val regionUntil = minOf(
+            until + template.samples.size + run.ms(ProbeDetector.FILTER_EDGE_MS),
+            run.capture.available(),
+        )
+        val found = if (from < until && regionFrom < regionUntil) {
+            run.detector.detect(
+                run.capture.read(regionFrom, regionUntil),
+                template,
+                from - regionFrom,
+                until - regionFrom,
+            )
+        } else {
+            null
+        }
+        val lag = found?.takeIf { it.accepted }?.let { it.arrival + regionFrom - zero }
+        val what = when {
+            found == null -> "nothing there"
+            lag == null -> "not accepted, margin ${fmt(found.marginDb)} dB"
+            else -> "lag ${fmt(run.toMs(lag.toDouble()))} ms, margin ${fmt(found.marginDb)} dB"
+        }
+        runLog.i(
+            TAG,
+            "probe ${probe.seq} ${probe.tier} ${probe.levelDbfs}dBFS frame ${probe.startFrame} near " +
+                "${fmt(run.toMs(center.toDouble()))} ms: $what",
+        )
+        return lag
+    }
+
+    /**
+     * True when the ladder should move on. With a locked lag: the latest [LADDER_MISSES]
+     * probes in a row were not accepted there. Without one: [LOCK_COUNT] probes were heard in
+     * full, no lag has that many arrivals that agree, and fewer than half of them were
+     * accepted at all. A speaker whose probes are accepted and do not agree is heard on this
+     * tier and moves (the HTC over Bluetooth, rig 2026-12-09): the next tier would say the
+     * same. A probe that would have arrived before [graced] is not counted either way.
+     */
+    private fun stepDue(run: Run, e: Evidence, graced: Int, lagFrom: Int): Boolean {
+        val lock = e.lock ?: run {
+            val heard = e.profiles.keys.count { run.zero(run.probe(it)) + lagFrom >= graced }
+            return heard >= LOCK_COUNT && e.accepted().size * 2 < heard
+        }
+        var misses = 0
+        for ((seq, lag) in e.lags.descendingMap()) {
+            if (lag != null) break
+            if (run.zero(run.probe(seq)) + lock >= graced) misses++
+        }
+        return misses >= LADDER_MISSES
+    }
+
+    /** Unmutes [active] and mutes every other client of the run; with null, unmutes all. The
+     *  mutes go first, so that two speakers are never unmuted by this. */
+    private suspend fun solo(run: Run, active: CalClient?) {
+        for (client in run.clients.sortedBy { it.id == active?.id }) {
+            val mute = active != null && client.id != active.id
+            if (run.muted[client.id] == mute) continue
+            control.sendSetVolume(client.id, muted = mute, percent = client.volumePercent)
+            run.muted[client.id] = mute
+        }
+    }
+
+    /**
+     * Writes [latencies] and reads each back from the server's status: a write to a client
+     * that is not connected answered OK and did not hold (rig, 2026-12-09). One retry.
+     * Returns the ids that still read otherwise; none if the host gave no reader.
+     */
+    private suspend fun settle(latencies: Map<String, Int>): Set<String> {
+        latencies.forEach { (id, ms) -> control.sendSetLatency(id, ms) }
+        val read = readLatencies ?: return emptySet()
+        suspend fun wrong(): Map<String, Int> {
+            control.sendGetStatus()
+            delay(READBACK_MS)
+            val actual = read()
+            return latencies.filterNot { (id, ms) -> actual[id] == ms }
+        }
+        val first = wrong()
+        if (first.isEmpty()) return emptySet()
+        runLog.w(TAG, "read-back mismatch, retrying: ${first.keys}")
+        first.forEach { (id, ms) -> control.sendSetLatency(id, ms) }
+        val still = wrong().keys
+        if (still.isNotEmpty()) runLog.e(TAG, "read-back FAILED after retry: $still")
+        return still
+    }
+
+    private fun describe(run: Run, target: CalClient, verdict: Verdict): String {
+        val before = run.before.getValue(target.id)
+        val text = when (verdict) {
+            is Verdict.Aligned -> when {
+                verdict.held ->
+                    "left alone (${fmt(verdict.offsetMs)} ms, within the $HOLD_MS ms of a speaker the last run aligned)"
+
+                verdict.checked -> "checked, aligned (${fmt(verdict.offsetMs)} ms)"
+
+                target.latencyMs != before ->
+                    "aligned (${fmt(verdict.offsetMs)} ms) at latency ${target.latencyMs}, was $before ms"
+
+                else -> "aligned (${fmt(verdict.offsetMs)} ms)"
+            }
+
+            is Verdict.Corrected ->
+                "latency $before -> ${verdict.latencyMs} ms, verified to ${fmt(verdict.residualMs)} ms"
+
+            is Verdict.Unstable -> if (verdict.betweenLooks) {
+                "unstable, it moved ${fmt(verdict.spreadMs)} ms between two looks of one round: " +
+                    "no latency can align it; nothing written"
+            } else {
+                "unstable, its arrivals spread ${fmt(verdict.spreadMs)} ms: no latency can align " +
+                    "it; nothing written"
+            }
+
+            Verdict.NotFound ->
+                "not found: it or the microphone passes nothing above 12 kHz, or it is too quiet " +
+                    "or too far; nothing written"
+
+            Verdict.Lost -> "found in its turn and not heard again at the end of the round; nothing written"
+
+            is Verdict.Failed -> verdict.reason
+        }
+        val drift = _drifts[target.id]?.let {
+            ", drifting, about ${fmt(abs(it))} ms a minute (it arrives ${if (it > 0) "later" else "earlier"} and " +
+                "${if (it > 0) "later" else "earlier"})"
+        } ?: ""
+        return target.name + ": " + text + drift
+    }
+
+    private fun progress(message: String) {
+        runLog.i(TAG, message)
+        _state.value = State.Running(message)
+    }
+
+    private fun fail(reason: String) {
+        runLog.w(TAG, "failed: $reason")
+        _state.value = State.Failed(reason)
+    }
+
+    private fun refuse(reason: String): Outcome {
+        fail(reason)
+        return Outcome.FAILED
+    }
+
+    companion object {
+        private const val TAG = "UltrasoundCalibrator"
+
+        /** An offset within this is left alone, and a correction must verify to within it.
+         *  The budget inside it: up to 6 ms of path difference between bands for a speaker
+         *  out of the line of sight, and 2.9 ms per metre of distance. */
+        const val TOLERANCE_MS = 12
+
+        /** A speaker whose own arrivals spread more than this gets no latency (the HTC on
+         *  OpenSL ES moved by 58 to 77 ms by itself). */
+        const val UNSTABLE_SPREAD_MS = 8
+
+        /** A known speaker is corrected only beyond this (owner's decision, 2026-12-10). */
+        const val HOLD_MS = 18
+
+        /** The media volume a run asks every phone for, unless the host says otherwise
+         *  (owner's decision, 2026-12-10, evening: 50, was 60). */
+        const val DEFAULT_BOOST_CEILING_PERCENT = 50
+
+        /** A new speaker's first probe: the last tier at its loudest, found on every speaker
+         *  of the rig (owner's decision, 2026-12-10). */
+        private val FIRST_CONTACT = ProbeSignal.Tier.entries.last().let { Program(it, it.maxLevelDbfs) }
+
+        /** The phones put their volume back by themselves when a lease ends; the run renews
+         *  it once it is [BOOST_RENEW_MS] old, checked every [POLL_MS] while it waits or
+         *  listens. */
+        private const val BOOST_LEASE_MS = 90_000L
+        private const val BOOST_RENEW_MS = 30_000
+
+        /** After the lease's end is published and before everybody is unmuted. */
+        private const val BOOST_RELEASE_MS = 500L
+
+        /** From the lease's publish to the louder speaker. A phone applied it about 0.1 s after
+         *  the publish (rig, 2026-12-10); when the louder sound reaches the mic over Bluetooth
+         *  was not measured. */
+        private const val BOOST_SETTLE_MS = 2_000
+
+        /** A turn ends when this many arrivals lie within [AGREE_MS]. */
+        const val AGREE_COUNT = 5
+        const val AGREE_MS = 3
+
+        /** Fewer accepted arrivals than this in a whole turn is "not found". */
+        const val MIN_ARRIVALS = 3
+
+        /** Probes per speaker where the lag is known: a known speaker's check, the second
+         *  look, the reference again, and the verify. */
+        private const val KNOWN_COUNT = 2
+
+        /** The reference at the end of a round must be within this of the start. */
+        private const val TIMELINE_MS = 3
+        private const val ROUNDS = 2
+
+        /** Probes in a row that are not found at a locked lag before the ladder moves on. */
+        private const val LADDER_MISSES = 2
+
+        /** A turn without a locked lag ends with this many accepted arrivals: enough to say
+         *  how far a speaker moves, and more than [AGREE_COUNT], so that a speaker that only
+         *  wanders a few ms gets the time to agree. */
+        private const val UNSTEADY_COUNT = 8
+
+        /** Arrivals in the first part of a turn are ignored: the mute of the last speaker
+         *  takes up to 0.3 s. */
+        private const val TURN_SETTLE_MS = 400
+
+        /** An unmute takes up to 1.5 s to be heard: a probe missing before that says nothing. */
+        private const val UNMUTE_GRACE_MS = 1_500
+
+        /** A turn (a step of the ladder) with no agreement ends after this, plus the width of
+         *  the lags it has to wait for. */
+        private const val TURN_MS = 6_000
+
+        /** Where the reference's lag can be when nothing is known: the server's buffer is 1 s,
+         *  the ring before it and the output path come on top. An assumption, not measured. */
+        private const val FIRST_LAG_MS = 2_500
+
+        /** Where a target's lag can be, around the reference's. The largest seen on the rig
+         *  was the HTC's 338 ms late; the test plan sets latencies wrong by 100 ms. */
+        private const val TARGET_EARLY_MS = 500
+        private const val TARGET_LATE_MS = 700
+
+        /** Half the window an arrival is looked for in once the lag is known. Narrower than
+         *  the shortest gap between probes, wider than the HTC's wander. */
+        private const val SEARCH_HALF_MS = 60
+        private const val BIN_MS = 4
+
+        /**
+         * Arrivals that must agree within [AGREE_MS] before a lag is believed. Not 2: a probe
+         * whose own arrival was not heard (its speaker still muted) answers at the lag of its
+         * neighbour's arrival, one random gap away, and two such lags within one search window
+         * of each other locked two of three target turns wrongly in the unit test's slowest
+         * room. Three that agree within 3 ms by chance: about 1 in 1000 [estimate].
+         */
+        private const val LOCK_COUNT = 3
+
+        /** After a latency write, before it is measured: as [SyncCalibrator]'s settle time. */
+        private const val LATENCY_SETTLE_MS = 7_000L
+        private const val READBACK_MS = 600L
+        private const val POLL_MS = 100L
+
+        private fun fmt(value: Double) = String.format(Locale.US, "%.1f", value)
+
+        private fun median(values: List<Int>): Double {
+            val sorted = values.sorted()
+            val mid = sorted.size / 2
+            return if (sorted.size % 2 == 1) sorted[mid].toDouble() else (sorted[mid - 1] + sorted[mid]) / 2.0
+        }
+
+        /** [needed] of [lags] that lie within [span] of each other, or null if there are none. */
+        private fun agreeing(lags: List<Int>, needed: Int, span: Int): List<Int>? {
+            val sorted = lags.sorted()
+            val from = (0..sorted.size - needed).firstOrNull { sorted[it + needed - 1] - sorted[it] <= span }
+            return from?.let { sorted.subList(it, it + needed) }
+        }
+
+        private fun agree(lags: List<Int>, needed: Int, span: Int) = agreeing(lags, needed, span) != null
+    }
+}
