@@ -1136,8 +1136,11 @@ class UltrasoundCalibrator(
          */
         private const val LOCK_COUNT = 3
 
-        /** After a latency write, before it is measured: as [SyncCalibrator]'s settle time. */
-        private const val LATENCY_SETTLE_MS = 7_000L
+        /** After a latency write and its read-back, before it is measured. A client played a
+         *  write 0.1 to 2.4 s after it was sent: over 50 ms it resyncs within 0.3 s of getting
+         *  it, 13 to 20 ms waits for its short buffer, 0.9 to 1.9 s (rig, 2026-12-14; three
+         *  phones, the HTC not measured). */
+        private const val LATENCY_SETTLE_MS = 3_000L
         private const val READBACK_MS = 600L
         private const val POLL_MS = 100L
 
