@@ -82,8 +82,8 @@ class CalibrationHost(
      *  the track that played, every line of the run. See [CalibrationLog]. */
     private val runLog: CalibrationLog? = null,
     /** What the ultrasound runs learned per speaker. The app reports through [forgetSpeaker]
-     *  when a client connects again and [forgetAllSpeakers] when this device's output changes.
-     *  See [AlignmentMemory] and [startFresh]. */
+     *  when a client connects again (this device's own is ignored there) and [forgetAllSpeakers]
+     *  when this device's output changes. See [AlignmentMemory] and [startFresh]. */
     private val alignment: AlignmentMemory? = null,
     /** The app's switch: false leaves every phone's volume as it is during an ultrasound run.
      *  Read at the start of each run. */
@@ -283,9 +283,14 @@ class CalibrationHost(
 
     /**
      * A speaker's client connected again: it may play through another output now, so what the
-     * ultrasound runs learned about it no longer holds. File I/O: call off the main thread.
+     * ultrasound runs learned about it no longer holds. Not for this device's own client: it
+     * leaves the server when the broadcast pauses and says hello again on play, and a change of
+     * its output comes through [forgetAllSpeakers]. Forgotten there, the reference's record would
+     * go with every pause, and the next run would take every speaker as new (rig, 2026-12-15).
+     * File I/O: call off the main thread.
      */
     fun forgetSpeaker(clientId: String) {
+        if (clientId == localClientId()) return
         alignment?.forget(clientId)
         if (isRunning) forgottenDuringRun += clientId
     }
