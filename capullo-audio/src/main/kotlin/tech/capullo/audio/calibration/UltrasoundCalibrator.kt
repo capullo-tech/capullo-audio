@@ -56,9 +56,12 @@ import kotlin.math.roundToInt
  * with a locked lag has found its speaker.
  *
  * **A second look.** At the end of a round every new target that was found is heard again, at
- * its lag, for [KNOWN_COUNT] probes. A speaker whose place moved more than
- * [UNSTABLE_SPREAD_MS] between its two looks drifts from turn to turn (Guer on the OPPO, rig
- * 2026-12-10: 2 ms inside a turn, 10 ms between turns) and gets no latency.
+ * its lag, for [KNOWN_COUNT] probes. A speaker whose arrivals spread more than
+ * [UNSTABLE_SPREAD_MS] in its turn, or whose two looks lie that far apart, moves by itself
+ * (Guer on the OPPO, rig 2026-12-15: a smooth swing of about 16 ms every 13 s). Within
+ * [SWING_MS] over the round it gets the middle of its arrivals, and the summary says that it
+ * moves by itself; it keeps no record, so every run measures it in full. Beyond that no
+ * latency can hold it within [TOLERANCE_MS] and it gets none.
  *
  * **Volume.** From the start of the run to its end, every phone (not a browser) is asked to
  * raise its media volume to the ceiling the host gives, with one lease; it is given back at
@@ -104,7 +107,8 @@ class UltrasoundCalibrator(
         CALIBRATED,
 
         /** At least one target is aligned or was corrected, and the rest were left out with
-         *  nothing written: unstable, not found, lost. [state] names them. */
+         *  nothing kept: unstable, not found, lost, or one that moves by itself and was not
+         *  where the middle of its round put it at the verify. [state] names them. */
         PARTLY,
 
         /** No target is aligned, a latency that was written did not hold, or the reference
@@ -117,15 +121,23 @@ class UltrasoundCalibrator(
         /**
          * Within [TOLERANCE_MS] of the reference; nothing written. Or [held]: a known speaker
          * beyond it and within [HOLD_MS], left as it is. [checked]: a known speaker, heard
-         * with [KNOWN_COUNT] probes where its record put it.
+         * with [KNOWN_COUNT] probes where its record put it. [swingMs]: it moves by itself by
+         * that much in one round, and [offsetMs] is the middle of it.
          */
-        data class Aligned(val offsetMs: Double, val held: Boolean = false, val checked: Boolean = false) : Verdict()
+        data class Aligned(
+            val offsetMs: Double,
+            val held: Boolean = false,
+            val checked: Boolean = false,
+            val swingMs: Double? = null,
+        ) : Verdict()
 
-        /** [latencyMs] was written, read back, and verified to [residualMs]. */
-        data class Corrected(val latencyMs: Int, val residualMs: Double) : Verdict()
+        /** [latencyMs] was written, read back, and verified to [residualMs]. [swingMs]: it
+         *  moves by itself by that much in one round, and [latencyMs] is for the middle of it. */
+        data class Corrected(val latencyMs: Int, val residualMs: Double, val swingMs: Double? = null) : Verdict()
 
-        /** No trim can align it: its own arrivals spread more than [UNSTABLE_SPREAD_MS], or
-         *  ([betweenLooks]) its two looks in one round lie that far apart. Nothing written. */
+        /** No latency can hold it: its turn found no lag where its arrivals agree, or they
+         *  spread more than [SWING_MS] in the turn or ([betweenLooks]) over the turn and its
+         *  second look. Nothing written. */
         data class Unstable(val spreadMs: Double, val betweenLooks: Boolean = false) : Verdict()
 
         /** No tier gave enough accepted arrivals: the speaker or the microphone passes
@@ -135,8 +147,11 @@ class UltrasoundCalibrator(
         /** Found in its turn and not heard again at the end of the round. Nothing written. */
         data object Lost : Verdict()
 
-        /** A latency was written and did not hold or did not verify; it was put back. */
-        data class Failed(val reason: String) : Verdict()
+        /** A latency was written and did not hold or did not verify; it was put back.
+         *  [unsteady]: a speaker that moves by itself, set to the middle of its round, and not
+         *  found there at the verify: the speaker failed, not the write, so the run counts it
+         *  as left out, not as a failure. */
+        data class Failed(val reason: String, val unsteady: Boolean = false) : Verdict()
     }
 
     private val _state = MutableStateFlow<State>(State.Idle)
@@ -177,9 +192,14 @@ class UltrasoundCalibrator(
         val steady: Boolean = true,
         val any: Boolean = true,
         val checked: Boolean = false,
+        /** It moves by itself: [center] is the middle of its arrivals, not their median. */
+        val swing: Boolean = false,
     ) {
         val median: Double get() = median(lags)
         val spread: Int get() = lags.max() - lags.min()
+
+        /** Where it is taken to be. */
+        val center: Double get() = if (swing) (lags.max() + lags.min()) / 2.0 else median
     }
 
     private class CaptureEnded : Exception()
@@ -424,7 +444,7 @@ class UltrasoundCalibrator(
                         ?: find(run, it, maxOf(center - run.ms(TARGET_EARLY_MS), 0), center + run.ms(TARGET_LATE_MS))
                     )
             }
-            looks = targetsHeard.filter { !it.second.checked && placed(run, it.second) }.associate { (target, heard) ->
+            looks = targetsHeard.filter { !it.second.checked && found(run, it.second) }.associate { (target, heard) ->
                 val lag = heard.median.roundToInt()
                 target.id to turn(run, target, heard.program, false, lag - half, lag + half, lag, KNOWN_COUNT)
             }
@@ -479,29 +499,33 @@ class UltrasoundCalibrator(
             val spreadMs = run.toMs(heard.spread.toDouble())
             val again = looks[target.id]
             val both = if (again != null && again.lags.size >= KNOWN_COUNT) Heard(heard.lags + again.lags, heard.program) else heard
-            val offsetMs = run.toMs(both.median - referenceHeard.median)
-            offsets[target.id] = offsetMs
             val movedMs = if (both === heard) null else run.toMs(abs(again!!.median - heard.median))
+            val swinging = spreadMs > UNSTABLE_SPREAD_MS || (movedMs ?: 0.0) > UNSTABLE_SPREAD_MS
+            val measured = if (swinging) Heard(both.lags, both.program, swing = true) else both
+            val swingMs = run.toMs(measured.spread.toDouble())
+            val swing = swingMs.takeIf { swinging && movedMs != null && found(run, heard) && it <= SWING_MS }
+            val offsetMs = run.toMs(measured.center - referenceHeard.median)
+            offsets[target.id] = offsetMs
             runLog.i(
                 TAG,
                 "${target.name}: ${heard.lags.size} arrival(s) on ${heard.program.tier}, offset " +
                     "${fmt(offsetMs)} ms, spread ${fmt(spreadMs)} ms" +
-                    (movedMs?.let { ", second look ${fmt(it)} ms away" } ?: ""),
+                    (movedMs?.let { ", second look ${fmt(it)} ms away" } ?: "") +
+                    (swing?.let { ", moves ${fmt(it)} ms in the round: its middle" } ?: ""),
             )
             when {
-                !placed(run, heard) -> _verdicts[target.id] = Verdict.Unstable(spreadMs)
+                !found(run, heard) -> _verdicts[target.id] = Verdict.Unstable(spreadMs)
 
                 movedMs == null -> _verdicts[target.id] = Verdict.Lost
 
-                movedMs > UNSTABLE_SPREAD_MS ->
-                    _verdicts[target.id] = Verdict.Unstable(movedMs, betweenLooks = true)
+                swinging && swing == null -> _verdicts[target.id] = Verdict.Unstable(swingMs, betweenLooks = true)
 
-                abs(offsetMs) <= TOLERANCE_MS -> _verdicts[target.id] = Verdict.Aligned(offsetMs)
+                abs(offsetMs) <= TOLERANCE_MS -> _verdicts[target.id] = Verdict.Aligned(offsetMs, swingMs = swing)
 
                 else -> {
                     // A later arrival is made earlier by a larger latency.
                     corrections[target.id] = target.latencyMs + offsetMs.roundToInt()
-                    toCorrect += target to both
+                    toCorrect += target to measured
                 }
             }
         }
@@ -513,7 +537,7 @@ class UltrasoundCalibrator(
         remember(run, reference, referenceHeard, targetsHeard, offsets)
         val outcome = when {
             good == _verdicts.size -> Outcome.CALIBRATED
-            good > 0 && _verdicts.values.none { it is Verdict.Failed } -> Outcome.PARTLY
+            good > 0 && _verdicts.values.none { it is Verdict.Failed && !it.unsteady } -> Outcome.PARTLY
             else -> Outcome.FAILED
         }
         val summary = targets.joinToString("; ") { describe(run, it, _verdicts.getValue(it.id)) } + note
@@ -539,7 +563,8 @@ class UltrasoundCalibrator(
     /**
      * What this run leaves in the memory. The reference and every target aligned or corrected
      * get a record at the latency they keep, which also says whether they drift; a target that
-     * moved, was lost or whose write failed loses its record; one not found keeps it.
+     * moved, was lost or whose write failed loses its record; one not found keeps it. One that
+     * moves by itself keeps none: a check of two probes cannot tell where its middle is.
      */
     private fun remember(
         run: Run,
@@ -558,21 +583,22 @@ class UltrasoundCalibrator(
             )
         }
         for ((target, heard) in targetsHeard) {
-            val (latency, offsetMs) = when (val verdict = _verdicts.getValue(target.id)) {
-                is Verdict.Aligned -> {
-                    unsettled -= target.id // a new speaker aligned at latency 0 keeps it
-                    target.latencyMs to offsets.getValue(target.id)
-                }
+            val verdict = _verdicts.getValue(target.id)
+            if (verdict is Verdict.Aligned) unsettled -= target.id // a new speaker aligned at latency 0 keeps it
+            val kept = when (verdict) {
+                is Verdict.Aligned -> (target.latencyMs to offsets.getValue(target.id)).takeIf { verdict.swingMs == null }
 
-                is Verdict.Corrected -> verdict.latencyMs to verdict.residualMs
+                is Verdict.Corrected -> (verdict.latencyMs to verdict.residualMs).takeIf { verdict.swingMs == null }
 
                 Verdict.NotFound -> continue
 
-                else -> {
-                    memory?.forget(target.id)
-                    continue
-                }
+                else -> null
             }
+            if (kept == null) {
+                memory?.forget(target.id)
+                continue
+            }
+            val (latency, offsetMs) = kept
             val record = SpeakerRecord.measured(
                 run.known[target.id],
                 latency,
@@ -586,11 +612,11 @@ class UltrasoundCalibrator(
         }
     }
 
-    /** True for a turn that found its speaker at one place: enough arrivals, a locked lag,
-     *  and a spread within [UNSTABLE_SPREAD_MS]. */
-    private fun placed(run: Run, heard: Heard) = heard.lags.size >= MIN_ARRIVALS &&
+    /** True for a turn that found its speaker: enough arrivals, a locked lag, and a spread
+     *  within [SWING_MS] (over [UNSTABLE_SPREAD_MS] it moves by itself: the class comment). */
+    private fun found(run: Run, heard: Heard) = heard.lags.size >= MIN_ARRIVALS &&
         heard.steady &&
-        run.toMs(heard.spread.toDouble()) <= UNSTABLE_SPREAD_MS
+        run.toMs(heard.spread.toDouble()) <= SWING_MS
 
     /** The turn that looks for [client] down its ladder, from its remembered program or, for a
      *  new speaker, from the first contact's. */
@@ -629,6 +655,8 @@ class UltrasoundCalibrator(
         progress("writing: " + corrected.joinToString { "${it.first.name} ${corrections[it.first.id]}ms" })
         val lost = settle(corrections)
         val failed = LinkedHashMap<CalClient, String>()
+        // Of them, the ones that move by themselves and were not where the middle of their round put them.
+        val unsteady = HashSet<String>()
         corrected.filter { it.first.id in lost }.forEach { (target, _) ->
             failed[target] = "its latency write did not hold (not connected?)"
         }
@@ -639,28 +667,39 @@ class UltrasoundCalibrator(
             val half = run.ms(SEARCH_HALF_MS)
             suspend fun at(client: CalClient, program: Program, lag: Int) = turn(run, client, program, false, lag - half, lag + half, lag, KNOWN_COUNT)
 
+            val swings = toVerify.associate { (target, heard) -> target.id to heard.takeIf { it.swing }?.let { run.toMs(it.spread.toDouble()) } }
             val center = referenceHeard.median.roundToInt()
             val before = at(reference, referenceHeard.program, center)
             val seen = toVerify.map { (target, heard) ->
                 val shift = run.ms(corrections.getValue(target.id) - target.latencyMs)
-                target to at(target, heard.program, heard.median.roundToInt() - shift)
+                target to at(target, heard.program, heard.center.roundToInt() - shift)
             }
             val after = at(reference, referenceHeard.program, center)
             val referenceHeld = before.lags.size >= KNOWN_COUNT &&
                 after.lags.size >= KNOWN_COUNT &&
                 abs(before.median - after.median) <= run.ms(TIMELINE_MS)
             for ((target, heard) in seen) {
+                val swing = swings[target.id]
                 if (!referenceHeld) {
                     failed[target] = "the verify round did not find the reference twice at one place"
                 } else if (heard.lags.size < KNOWN_COUNT) {
-                    failed[target] = "the verify round did not find it where its new latency puts it"
+                    failed[target] = if (swing != null) {
+                        "it moves by itself: the verify did not find it where the middle of its round (${fmt(swing)} ms) puts it"
+                    } else {
+                        "the verify round did not find it where its new latency puts it"
+                    }
+                    if (swing != null) unsteady += target.id
                 } else {
                     val residualMs = run.toMs(heard.median - median(before.lags + after.lags))
                     if (abs(residualMs) <= TOLERANCE_MS) {
                         val latency = corrections.getValue(target.id)
-                        _verdicts[target.id] = Verdict.Corrected(latency, residualMs)
+                        _verdicts[target.id] = Verdict.Corrected(latency, residualMs, swing)
                         unsettled -= target.id
                         history?.record(target.id, latency - run.before.getValue(target.id), latency)
+                    } else if (swing != null) {
+                        failed[target] = "it moves by itself: set to the middle of its round (${fmt(swing)} ms), it was " +
+                            "still ${fmt(residualMs)} ms off at the verify"
+                        unsteady += target.id
                     } else {
                         failed[target] = "after the write it was still ${fmt(residualMs)} ms off"
                     }
@@ -679,6 +718,7 @@ class UltrasoundCalibrator(
                 } else {
                     "$reason; its latency is $before ms as before"
                 },
+                unsteady = target.id in unsteady && target.id !in stuck,
             )
         }
     }
@@ -1005,8 +1045,8 @@ class UltrasoundCalibrator(
                 "latency $before -> ${verdict.latencyMs} ms, verified to ${fmt(verdict.residualMs)} ms"
 
             is Verdict.Unstable -> if (verdict.betweenLooks) {
-                "unstable, it moved ${fmt(verdict.spreadMs)} ms between two looks of one round: " +
-                    "no latency can align it; nothing written"
+                "unstable, it moves by itself, ${fmt(verdict.spreadMs)} ms over its two looks of one round: " +
+                    "more than $SWING_MS ms, so no latency can hold it within $TOLERANCE_MS ms; nothing written"
             } else {
                 "unstable, its arrivals spread ${fmt(verdict.spreadMs)} ms: no latency can align " +
                     "it; nothing written"
@@ -1020,11 +1060,16 @@ class UltrasoundCalibrator(
 
             is Verdict.Failed -> verdict.reason
         }
+        val swing = when (verdict) {
+            is Verdict.Aligned -> verdict.swingMs
+            is Verdict.Corrected -> verdict.swingMs
+            else -> null
+        }?.let { "; it moves by itself, ${fmt(it)} ms in one round, so this is the middle of it" } ?: ""
         val drift = _drifts[target.id]?.let {
             ", drifting, about ${fmt(abs(it))} ms a minute (it arrives ${if (it > 0) "later" else "earlier"} and " +
                 "${if (it > 0) "later" else "earlier"})"
         } ?: ""
-        return target.name + ": " + text + drift
+        return target.name + ": " + text + swing + drift
     }
 
     private fun progress(message: String) {
@@ -1050,9 +1095,15 @@ class UltrasoundCalibrator(
          *  out of the line of sight, and 2.9 ms per metre of distance. */
         const val TOLERANCE_MS = 12
 
-        /** A speaker whose own arrivals spread more than this gets no latency (the HTC on
-         *  OpenSL ES moved by 58 to 77 ms by itself). */
+        /** A speaker whose arrivals spread more than this in its turn, or whose two looks lie
+         *  this far apart, moves by itself; see [SWING_MS]. */
         const val UNSTABLE_SPREAD_MS = 8
+
+        /** One that moves by itself up to this over a round gets the middle of its arrivals, and
+         *  then stays within [TOLERANCE_MS] of the latency it gets: Guer on the OPPO swings
+         *  16 ms peak to peak, and a replay of the run on it put the middle within 5 ms of the
+         *  true one (rig, 2026-12-15). More, as the HTC on OpenSL ES (58 to 77 ms), gets none. */
+        const val SWING_MS = 2 * TOLERANCE_MS
 
         /** A known speaker is corrected only beyond this (owner's decision, 2026-12-10). */
         const val HOLD_MS = 18
