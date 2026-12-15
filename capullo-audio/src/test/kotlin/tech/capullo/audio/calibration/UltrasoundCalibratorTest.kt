@@ -20,6 +20,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.time.Duration.Companion.minutes
@@ -505,19 +506,21 @@ class UltrasoundCalibratorTest {
     }
 
     @Test
-    fun `a speaker that does not hold still is reported unstable and not written`() = scene(
+    fun `a speaker that jumps by itself more than its round showed is put back after its verify, and the run is partly done`() = scene(
         box,
+        // 3 s at each place, up to 38 ms apart: its round sees 24 ms of it, the verify more.
         Speaker("htc", lagMs = 1300.0, wanderMs = listOf(0.0, 18.0, -15.0, 9.0, -20.0)),
         Speaker("late", lagMs = 1160.0),
     ) {
         assertEquals(Outcome.PARTLY, run())
 
-        assertTrue((verdict("htc") as Verdict.Unstable).spreadMs > UltrasoundCalibrator.UNSTABLE_SPREAD_MS)
+        val htc = verdict("htc") as Verdict.Failed
+        assertTrue(htc.toString(), htc.unsteady)
         assertEquals(-40.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
-        assertTrue(room.latencyCalls.none { it.first == "htc" })
         assertNull(memory.known["htc"])
         val partly = (calibrator.state.value as SyncCalibrator.State.Partly).summary
-        assertTrue(partly, "htc: unstable" in partly && "late: latency 0 -> " in partly)
+        assertTrue(partly, "htc: it moves by itself" in partly && "its latency is 0 ms as before" in partly)
+        assertTrue(partly, "late: latency 0 -> " in partly)
         assertRoomAsBefore("late")
     }
 
@@ -664,19 +667,59 @@ class UltrasoundCalibratorTest {
     }
 
     @Test
-    fun `a speaker that moved between its two looks of one round is unstable and not written`() = scene(
+    fun `a speaker that moved between its two looks of one round gets the middle of them, and the summary says so`() = scene(
         box,
-        // Still inside a turn, 10 ms elsewhere at the end of the round (Guer on the OPPO, rig 2026-12-10).
+        // Still inside a turn, 10 ms elsewhere at the end of the round.
         Speaker("guer", lagMs = 1250.0, wanderMs = listOf(0.0, 10.0), wanderBlockMs = DRIFT_BLOCK_MS),
+        Speaker("late", lagMs = 1260.0),
+    ) {
+        assertEquals(Outcome.CALIBRATED, run())
+
+        val guer = verdict("guer") as Verdict.Corrected
+        assertEquals(55.0, guer.latencyMs.toDouble(), 1.0)
+        assertEquals(10.0, guer.swingMs!!, 1.0)
+        assertTrue(guer.toString(), abs(guer.residualMs) <= UltrasoundCalibrator.TOLERANCE_MS)
+        assertEquals(guer.latencyMs, room.speaker("guer").latencyMs)
+        // A check of two probes cannot tell its middle: no record, the next run measures it in full.
+        assertNull(memory.known["guer"])
+        val done = (calibrator.state.value as SyncCalibrator.State.Done).summary
+        assertTrue(done, "guer: latency 0 -> ${guer.latencyMs} ms" in done && "it moves by itself, " in done)
+        assertEquals(60.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
+        assertNull((verdict("late") as Verdict.Corrected).swingMs)
+        assertRoomAsBefore("guer", "late")
+    }
+
+    @Test
+    fun `a speaker that swings smoothly by itself is set to the middle of its swing`() = scene(
+        box,
+        // Guer on the OPPO (rig, 2026-12-15): about 16 ms peak to peak, one cycle in 13 s.
+        Speaker("guer", lagMs = 1250.0, wanderMs = GUER_SWING, wanderBlockMs = 650),
+    ) {
+        assertEquals(Outcome.CALIBRATED, run())
+
+        val guer = verdict("guer") as Verdict.Corrected
+        assertEquals(50.0, guer.latencyMs.toDouble(), 5.0)
+        assertTrue(guer.toString(), guer.swingMs!! > UltrasoundCalibrator.UNSTABLE_SPREAD_MS)
+        assertTrue(guer.toString(), abs(guer.residualMs) <= UltrasoundCalibrator.TOLERANCE_MS)
+        assertNull(memory.known["guer"])
+        assertRoomAsBefore("guer")
+    }
+
+    @Test
+    fun `a speaker that moves more than the swing a latency can hold is unstable and not written`() = scene(
+        box,
+        Speaker("guer", lagMs = 1250.0, wanderMs = listOf(0.0, 30.0), wanderBlockMs = DRIFT_BLOCK_MS),
         Speaker("late", lagMs = 1260.0),
     ) {
         assertEquals(Outcome.PARTLY, run())
 
         val guer = verdict("guer") as Verdict.Unstable
         assertTrue(guer.toString(), guer.betweenLooks)
-        assertEquals(10.0, guer.spreadMs, 1.0)
+        assertEquals(30.0, guer.spreadMs, 1.5)
         assertTrue(room.latencyCalls.none { it.first == "guer" })
         assertNull(memory.known["guer"])
+        val partly = (calibrator.state.value as SyncCalibrator.State.Partly).summary
+        assertTrue(partly, "guer: unstable, it moves by itself" in partly)
         assertEquals(60.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertRoomAsBefore("late")
     }
@@ -782,6 +825,9 @@ class UltrasoundCalibratorTest {
 
         /** Longer than the first target's turn, shorter than the way to its second look. */
         const val DRIFT_BLOCK_MS = 11_000
+
+        /** A triangle of ±8 ms in 20 steps: with 650 ms a step, one cycle in 13 s. */
+        val GUER_SWING = (0 until 20).map { -8.0 + 1.6 * if (it <= 10) it else 20 - it }
 
         private val filters = HashMap<Int, DoubleArray>()
 
