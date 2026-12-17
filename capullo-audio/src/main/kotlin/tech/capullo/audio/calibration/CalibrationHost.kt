@@ -91,6 +91,14 @@ class CalibrationHost(
     /** The media volume an ultrasound run asks every phone for, in percent: the app's setting.
      *  Read at the start of each run. */
     private val boostCeilingPercent: () -> Int = { UltrasoundCalibrator.DEFAULT_BOOST_CEILING_PERCENT },
+    /**
+     * Sets a client to play only the stream's "left" or "right" channel, or "stereo", as the
+     * app's own channel control does (its name's `[L]`/`[R]`/`[S]` tag, and this device's player
+     * directly for its own client), sent in order on the control connection. With it, an
+     * ultrasound run measures two speakers per turn ([UltrasoundCalibrator]); a crash recovery
+     * puts their tags back. Null: one speaker per turn.
+     */
+    private val setChannel: (suspend (clientId: String, channel: String) -> Unit)? = null,
 ) {
 
     /** Arms a reference PCM source, returning the action that disarms it, or null when this device
@@ -210,6 +218,7 @@ class CalibrationHost(
                 raiseVolumes = raiseVolumes(),
                 boostCeilingPercent = boostCeilingPercent(),
                 runLog = runLog,
+                setChannel = setChannel,
             )
             runState = ultrasound.state
             calibrate = { ultrasound.calibrate(ordered) }
@@ -262,8 +271,10 @@ class CalibrationHost(
             suppressAudioFocusLosses(true)
             try {
                 calibrate()
-                refreshStatus?.invoke()
             } finally {
+                // Every way out, a stop included: the app's view of the clients is then the
+                // server's, mutes and tags as the run left them.
+                withContext(NonCancellable) { refreshStatus?.invoke() }
                 suppressAudioFocusLosses(false)
                 // Belt and braces: tapArm(null) already disarmed, but a death between arming and
                 // the calibrator's own finally would otherwise leave a client-side reference tap
@@ -361,6 +372,7 @@ class CalibrationHost(
             { id, latencyMs -> ctl.sendSetLatency(id, latencyMs) },
             { id, muted, percent -> ctl.sendSetVolume(id, muted, percent) },
             runLog,
+            setChannel,
         )
     }
 

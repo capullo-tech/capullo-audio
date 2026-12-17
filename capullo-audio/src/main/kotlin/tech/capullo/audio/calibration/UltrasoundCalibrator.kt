@@ -11,11 +11,12 @@ import tech.capullo.audio.calibration.SyncCalibrator.State
 import java.util.Locale
 import java.util.TreeMap
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.roundToInt
 
 /**
- * The ultrasound run: aligns the speakers of a broadcast by turns. One speaker at a time is
- * unmuted and plays probes the detector knows exactly ([ProbeSignal], [ProbeDetector]), mixed
+ * The ultrasound run: aligns the speakers of a broadcast by turns. One speaker at a time (two,
+ * below) is unmuted and plays probes the detector knows exactly ([ProbeSignal], [ProbeDetector]), mixed
  * into the stream by the server ([ProbeMixer]) while the music goes on. The probes are high
  * sweeps, not all of them inaudible: the last tier (12-16 kHz) is heard by most people.
  * `DESIGN-turn-calibration.md` has the reasons and the rig numbers behind every constant here.
@@ -63,6 +64,25 @@ import kotlin.math.roundToInt
  * moves by itself; it keeps no record, so every run measures it in full. Beyond that no
  * latency can hold it within [TOLERANCE_MS] and it gets none.
  *
+ * **Two speakers in one turn.** With [setChannel], the targets whose turns play the first
+ * contact's probe anyway (new ones, and known ones recorded on it) and that a run has seen
+ * follow a channel tag ([AlignmentMemory.followsTags]) go in pairs, in the run's order: for the
+ * run, the first of a pair plays only the stream's left channel and the second only the right
+ * ([setChannel], their `[L]`/`[R]` tag), and their shared turns play the two halves of the
+ * probe, one per channel ([ProbeSignal.Half], [ProbeMixer.playPair]), each looked for in its
+ * own band. First turns, second looks and verifies are shared this way; the reference and
+ * every other turn stay alone. A side not heard in its pair gets the turn it would have had
+ * alone.
+ *
+ * A speaker whose player ignores its tag plays both halves, and its partner may then be taken
+ * at its lag; when the two arrive together nothing in the capture tells that apart from two
+ * speakers that are in step. So a speaker is paired only once a run has seen it alone play
+ * only its channel: a target not seen yet is tagged to the left for the run, and its second
+ * look, alone as before, plays the two halves; heard in the left half and not in the right one,
+ * it follows its tag and the memory keeps that. Browsers are never paired: whether one switches
+ * in time is not known. Every tag is put back at the end, after the unmutes, and kept in the
+ * [journal].
+ *
  * **Volume.** From the start of the run to its end, every phone (not a browser) is asked to
  * raise its media volume to the ceiling the host gives, with one lease; it is given back at
  * the end. The phone decides ([OsVolumeBoost]): one at volume 0 stays there, and one is never
@@ -96,6 +116,12 @@ class UltrasoundCalibrator(
     private val raiseVolumes: Boolean = true,
     /** The media volume every phone is asked for during the run, in percent. */
     private val boostCeilingPercent: Int = DEFAULT_BOOST_CEILING_PERCENT,
+    /**
+     * Sets a speaker to play only the stream's "left" or "right" channel, or "stereo": its
+     * name's `[L]`/`[R]`/`[S]` tag, as the app's channel control sets it, sent in order with
+     * the run's other writes. Null: no two speakers share a turn.
+     */
+    private val setChannel: (suspend (clientId: String, channel: String) -> Unit)? = null,
     /** Wall clock ms, for the time of a record and the drift. */
     private val clock: () -> Long = System::currentTimeMillis,
     /** Of the gaps between the probes. Logged, so that a run can be replayed. */
@@ -184,7 +210,9 @@ class UltrasoundCalibrator(
      * The accepted arrivals of one turn, as lags in samples, and what was playing last.
      * Not [steady]: the arrivals never gave [LOCK_COUNT] that agree, so they say that the
      * speaker is there and moves, and no more. Not [any]: no probe of the turn was accepted.
-     * [checked]: a known speaker's check, [KNOWN_COUNT] arrivals that agree.
+     * [checked]: a known speaker's check, [KNOWN_COUNT] arrivals that agree. [levelDb]: the
+     * median strength of the accepted arrivals against the probe as played, as the
+     * microphone heard them (logged, nothing decided on it).
      */
     private class Heard(
         val lags: List<Int>,
@@ -194,6 +222,9 @@ class UltrasoundCalibrator(
         val checked: Boolean = false,
         /** It moves by itself: [center] is the middle of its arrivals, not their median. */
         val swing: Boolean = false,
+        val levelDb: Double? = null,
+        /** Heard in a shared turn, on this half of the probe. */
+        val half: ProbeSignal.Half? = null,
     ) {
         val median: Double get() = median(lags)
         val spread: Int get() = lags.max() - lags.min()
@@ -201,6 +232,9 @@ class UltrasoundCalibrator(
         /** Where it is taken to be. */
         val center: Double get() = if (swing) (lags.max() + lags.min()) / 2.0 else median
     }
+
+    /** One side of a shared turn: who, where its lags are looked for, and how many must agree. */
+    private class Spec(val client: CalClient, val lagFrom: Int, val lagUntil: Int, val lock: Int?, val needed: Int)
 
     private class CaptureEnded : Exception()
 
@@ -210,6 +244,10 @@ class UltrasoundCalibrator(
         var clients: List<CalClient>,
         /** Client id to its record, for the known speakers. */
         val known: Map<String, SpeakerRecord>,
+        /** The targets that share their turns, left first. */
+        val pairs: List<Pair<CalClient, CalClient>>,
+        /** The targets whose second look shows whether they follow their tag. */
+        val trials: Set<String>,
     ) {
         val rate = capture.sampleRate
         val detector = ProbeDetector(rate)
@@ -218,6 +256,18 @@ class UltrasoundCalibrator(
 
         /** The latency of each client before the run. */
         val before = clients.associate { it.id to it.latencyMs }
+
+        /** Each paired target's half of the probe and its partner. */
+        val halves = pairs.flatMap { (l, r) -> listOf(l.id to ProbeSignal.Half.LOW, r.id to ProbeSignal.Half.HIGH) }.toMap()
+        private val partners = pairs.flatMap { (l, r) -> listOf(l.id to r.id, r.id to l.id) }.toMap()
+
+        /** The channel tags this run wrote, client id to the channel of before, and the
+         *  capture index from which they are heard. */
+        val retagged = LinkedHashMap<String, String>()
+        var tagsHeardFrom = 0
+
+        /** The id of [id]'s partner for a shared turn, or null. */
+        fun partnerOf(id: String) = partners[id]
 
         /** The new speakers whose latency was written to 0, and the capture index from which
          *  that is heard. */
@@ -246,8 +296,12 @@ class UltrasoundCalibrator(
         fun probe(seq: Int) = probes[seq - probes[0].seq]
     }
 
-    /** What one turn knows about the probes of one generation. */
-    private class Evidence(val generation: Int, val program: Program, var lock: Int?) {
+    /** What one turn knows about the probes of one generation, looked for in [half] of their
+     *  band (null: all of it). */
+    private class Evidence(val generation: Int, val program: Program, var lock: Int?, val half: ProbeSignal.Half? = null) {
+        /** Probe seq to the strength of its accepted arrival, in dB against the probe as played. */
+        val levels = HashMap<Int, Double>()
+
         /** Probe seq to how strongly each lag bin answers, before a lag is locked. */
         val profiles = LinkedHashMap<Int, FloatArray>()
 
@@ -294,6 +348,7 @@ class UltrasoundCalibrator(
         } else {
             clients.mapNotNull { client -> record(client)?.let { client.id to it } }.toMap()
         }
+        val (pairs, trials) = plan(targets, known)
         runLog.i(
             TAG,
             "ultrasound run starts (seed $seed), reference first: " +
@@ -304,9 +359,12 @@ class UltrasoundCalibrator(
         _drifts.clear()
         unsettled.clear()
         // The first write of a run is a mute. Without the journal, a process death in a turn
-        // would leave the room muted but for one speaker.
+        // would leave the room muted but for one speaker, and a pair tagged to one channel.
+        val tagged = pairs.flatMap { it.toList() }.map { it.id }.toSet() + trials
         if (journal != null && !journal.save(
-                clients.associate { it.id to ClientSnapshot(it.latencyMs, it.volumePercent, it.muted) },
+                clients.associate {
+                    it.id to ClientSnapshot(it.latencyMs, it.volumePercent, it.muted, channelOf(it.name).takeIf { _ -> it.id in tagged })
+                },
             )
         ) {
             return refuse("could not journal the state before the run: not started, to stay crash-safe")
@@ -316,13 +374,14 @@ class UltrasoundCalibrator(
             journal?.clear()
             return refuse("the microphone could not be opened")
         }
-        val run = Run(capture, clients, known)
+        val run = Run(capture, clients, known, pairs, trials)
         var outcome = Outcome.FAILED
         var cancelled = false
         try {
             mixer.start(seed)
             raise(run)
             zero(run, clients.filter { it.id !in known && it.latencyMs != 0 })
+            tag(run)
             outcome = measure(run, note)
         } catch (e: CancellationException) {
             cancelled = true
@@ -348,11 +407,13 @@ class UltrasoundCalibrator(
                         control.sendSetLatency(it.id, it.latencyMs)
                         control.sendSetVolume(it.id, muted = false, percent = it.volumePercent)
                     }
+                    untag(run)
                     journal?.clear()
                     fail("stopped; latencies and volumes are as before the run")
                 } else {
                     unsettled.forEach { (id, before) -> control.sendSetLatency(id, before) }
                     solo(run, null)
+                    untag(run)
                     journal?.clear()
                 }
             }
@@ -382,6 +443,48 @@ class UltrasoundCalibrator(
         if (now - run.leasedAt < run.ms(BOOST_RENEW_MS)) return
         publishOsBoost?.invoke(run.raised, BOOST_LEASE_MS)
         run.leasedAt = now
+    }
+
+    /**
+     * The targets that share their turns: those whose turns play [PAIR] anyway (a new one's
+     * first contact, or a known one recorded on it) and that follow their tags, browsers left
+     * out, two by two in the run's order; an odd one stays alone. And the trials: the others of
+     * those that have not shown yet whether they follow their tags. None without [setChannel].
+     */
+    private fun plan(targets: List<CalClient>, known: Map<String, SpeakerRecord>): Pair<List<Pair<CalClient, CalClient>>, Set<String>> {
+        if (setChannel == null) return emptyList<Pair<CalClient, CalClient>>() to emptySet()
+        val candidates = targets.filter { target ->
+            !target.id.startsWith(SyncCalibrator.WEB_CLIENT_PREFIX) &&
+                (known[target.id]?.let { Program(it.tier, it.levelDbfs) } ?: FIRST_CONTACT) == PAIR
+        }
+        val (proven, unproven) = candidates.partition { memory?.followsTags(it.id) == true }
+        return proven.chunked(2).filter { it.size == 2 }.map { it[0] to it[1] } to unproven.map { it.id }.toSet()
+    }
+
+    /** Tags each pair's first speaker to the left channel and its second to the right, and
+     *  each trial to the left, for the run. A tag is noted before it is written: whatever ends
+     *  the run puts it back. */
+    private suspend fun tag(run: Run) {
+        val set = setChannel ?: return
+        val wanted = run.pairs.flatMap { (l, r) -> listOf(l to LEFT, r to RIGHT) } +
+            run.clients.filter { it.id in run.trials }.map { it to LEFT }
+        if (wanted.isEmpty()) return
+        if (run.pairs.isNotEmpty()) {
+            progress("in pairs, one half of the probe each: " + run.pairs.joinToString { (l, r) -> "${l.name} left with ${r.name} right" })
+        }
+        for ((client, channel) in wanted) {
+            val before = channelOf(client.name)
+            if (before == channel) continue
+            run.retagged[client.id] = before
+            set(client.id, channel)
+        }
+        run.tagsHeardFrom = run.capture.available() + run.ms(CHANNEL_SETTLE_MS)
+    }
+
+    /** Puts back every tag [tag] wrote. */
+    private suspend fun untag(run: Run) {
+        val set = setChannel ?: return
+        run.retagged.forEach { (id, before) -> set(id, before) }
     }
 
     /**
@@ -438,16 +541,8 @@ class UltrasoundCalibrator(
                 return Outcome.FAILED
             }
             val center = first.median.roundToInt()
-            targetsHeard = targets.map {
-                it to (
-                    check(run, it, center)
-                        ?: find(run, it, maxOf(center - run.ms(TARGET_EARLY_MS), 0), center + run.ms(TARGET_LATE_MS))
-                    )
-            }
-            looks = targetsHeard.filter { !it.second.checked && found(run, it.second) }.associate { (target, heard) ->
-                val lag = heard.median.roundToInt()
-                target.id to turn(run, target, heard.program, false, lag - half, lag + half, lag, KNOWN_COUNT)
-            }
+            targetsHeard = firstTurns(run, targets, center)
+            looks = looks(run, targetsHeard.filter { !it.second.checked && found(run, it.second) })
             val again = turn(run, reference, first.program, false, center - half, center + half, center, KNOWN_COUNT)
             if (again.lags.size >= KNOWN_COUNT && abs(again.median - first.median) <= run.ms(TIMELINE_MS)) {
                 referenceHeard = Heard(first.lags + again.lags, first.program)
@@ -477,7 +572,7 @@ class UltrasoundCalibrator(
                 runLog.i(
                     TAG,
                     "${target.name}: checked, ${heard.lags.size} arrival(s) on ${heard.program.tier} " +
-                        "where its record put it, offset ${fmt(offsetMs)} ms",
+                        "where its record put it, offset ${fmt(offsetMs)} ms" + level(heard),
                 )
                 when {
                     abs(offsetMs) <= TOLERANCE_MS -> _verdicts[target.id] = Verdict.Aligned(offsetMs, checked = true)
@@ -511,7 +606,7 @@ class UltrasoundCalibrator(
                 "${target.name}: ${heard.lags.size} arrival(s) on ${heard.program.tier}, offset " +
                     "${fmt(offsetMs)} ms, spread ${fmt(spreadMs)} ms" +
                     (movedMs?.let { ", second look ${fmt(it)} ms away" } ?: "") +
-                    (swing?.let { ", moves ${fmt(it)} ms in the round: its middle" } ?: ""),
+                    (swing?.let { ", moves ${fmt(it)} ms in the round: its middle" } ?: "") + level(heard),
             )
             when {
                 !found(run, heard) -> _verdicts[target.id] = Verdict.Unstable(spreadMs)
@@ -641,6 +736,80 @@ class UltrasoundCalibrator(
         return null
     }
 
+    /** Each target's first turn: a known one's check, then a full turn if it is not there; a
+     *  new one's full turn. Partners share theirs; a side not settled there gets its own. */
+    private suspend fun firstTurns(run: Run, targets: List<CalClient>, center: Int): List<Pair<CalClient, Heard>> {
+        val byId = targets.associateBy { it.id }
+        val half = run.ms(SEARCH_HALF_MS)
+        fun spec(target: CalClient) = run.known[target.id]?.let {
+            val lag = center + run.ms(it.offsetMs)
+            Spec(target, lag - half, lag + half, lag, KNOWN_COUNT)
+        } ?: Spec(target, maxOf(center - run.ms(TARGET_EARLY_MS), 0), center + run.ms(TARGET_LATE_MS), null, AGREE_COUNT)
+
+        suspend fun alone(target: CalClient) = check(run, target, center)
+            ?: find(run, target, maxOf(center - run.ms(TARGET_EARLY_MS), 0), center + run.ms(TARGET_LATE_MS))
+
+        val heard = HashMap<String, Heard>()
+        for (target in targets) {
+            if (target.id in heard) continue
+            val partner = run.partnerOf(target.id)?.let { byId[it] }
+            if (partner == null) {
+                heard[target.id] = alone(target)
+                continue
+            }
+            val shared = pairTurn(run, spec(target), spec(partner))
+            for (side in listOf(target, partner)) {
+                val got = shared[side.id]
+                val checked = got?.takeIf { side.id in run.known }?.let { g ->
+                    agreeing(g.lags, KNOWN_COUNT, run.ms(AGREE_MS))?.let { Heard(it, g.program, checked = true, levelDb = g.levelDb, half = g.half) }
+                }
+                heard[side.id] = when {
+                    checked != null -> checked
+
+                    got == null || side.id in run.known -> {
+                        progress("${side.name}: not settled in its pair, so a turn alone")
+                        alone(side)
+                    }
+
+                    else -> got
+                }
+            }
+        }
+        return targets.map { it to heard.getValue(it.id) }
+    }
+
+    /** The second look at each target found in its first turn, at its lag; partners share it,
+     *  and a trial plays the halves to show whether it follows its tag ([trialLook]). */
+    private suspend fun looks(run: Run, found: List<Pair<CalClient, Heard>>): Map<String, Heard> {
+        val half = run.ms(SEARCH_HALF_MS)
+        val byId = found.associate { it.first.id to it }
+        val looks = HashMap<String, Heard>()
+        for ((target, heard) in found) {
+            if (target.id in looks) continue
+            val lag = heard.median.roundToInt()
+            suspend fun alone(client: CalClient, at: Heard): Heard {
+                if (client.id in run.trials && at.program == PAIR) return trialLook(run, client, at)
+                val l = at.median.roundToInt()
+                return turn(run, client, at.program, false, l - half, l + half, l, KNOWN_COUNT)
+            }
+            val other = run.partnerOf(target.id)?.let { byId[it] }?.takeIf { heard.program == PAIR && it.second.program == PAIR }
+            if (other == null) {
+                looks[target.id] = alone(target, heard)
+                continue
+            }
+            val (partner, partnerHeard) = other
+            val otherLag = partnerHeard.median.roundToInt()
+            val shared = pairTurn(
+                run,
+                Spec(target, lag - half, lag + half, lag, KNOWN_COUNT),
+                Spec(partner, otherLag - half, otherLag + half, otherLag, KNOWN_COUNT),
+            )
+            looks[target.id] = shared[target.id] ?: alone(target, heard)
+            looks[partner.id] = shared[partner.id] ?: alone(partner, partnerHeard)
+        }
+        return looks
+    }
+
     /** Writes [corrections] (client id to new latency), reads them back, verifies them by a
      *  round of turns at the lags they should now have, and puts back what failed. */
     private suspend fun correct(
@@ -670,10 +839,30 @@ class UltrasoundCalibrator(
             val swings = toVerify.associate { (target, heard) -> target.id to heard.takeIf { it.swing }?.let { run.toMs(it.spread.toDouble()) } }
             val center = referenceHeard.median.roundToInt()
             val before = at(reference, referenceHeard.program, center)
-            val seen = toVerify.map { (target, heard) ->
-                val shift = run.ms(corrections.getValue(target.id) - target.latencyMs)
-                target to at(target, heard.program, heard.center.roundToInt() - shift)
+            val expected = toVerify.associate { (target, heard) ->
+                target.id to heard.center.roundToInt() - run.ms(corrections.getValue(target.id) - target.latencyMs)
             }
+            val byId = toVerify.associateBy { it.first.id }
+            val verified = HashMap<String, Heard>()
+            for ((target, heard) in toVerify) {
+                if (target.id in verified) continue
+                val lag = expected.getValue(target.id)
+                val other = run.partnerOf(target.id)?.let { byId[it] }?.takeIf { heard.program == PAIR && it.second.program == PAIR }
+                if (other == null) {
+                    verified[target.id] = at(target, heard.program, lag)
+                    continue
+                }
+                val (partner, partnerHeard) = other
+                val otherLag = expected.getValue(partner.id)
+                val shared = pairTurn(
+                    run,
+                    Spec(target, lag - half, lag + half, lag, KNOWN_COUNT),
+                    Spec(partner, otherLag - half, otherLag + half, otherLag, KNOWN_COUNT),
+                )
+                verified[target.id] = shared[target.id] ?: at(target, heard.program, lag)
+                verified[partner.id] = shared[partner.id] ?: at(partner, partnerHeard.program, otherLag)
+            }
+            val seen = toVerify.map { (target, _) -> target to verified.getValue(target.id) }
             val after = at(reference, referenceHeard.program, center)
             val referenceHeld = before.lags.size >= KNOWN_COUNT &&
                 after.lags.size >= KNOWN_COUNT &&
@@ -740,18 +929,144 @@ class UltrasoundCalibrator(
         needed: Int,
     ): Heard {
         val wasMuted = run.muted.getValue(active.id)
-        solo(run, active)
+        solo(run, setOf(active.id))
         val ready = if (active.id in run.zeroed) maxOf(run.raisedFrom, run.zeroHeardFrom) else run.raisedFrom
+        await(run, ready, active.name)
+        return collect(run, active, wasMuted, start, ladder, lagFrom, lagUntil, lock, needed)
+    }
+
+    /** Waits until the capture reaches [ready], renewing the lease meanwhile. */
+    private suspend fun await(run: Run, ready: Int, who: String) {
         val wait = ready - run.capture.available()
-        if (wait > 0) {
-            progress("${active.name}: waiting ${fmt(run.toMs(wait.toDouble()) / 1000)} s for the new volume or latency to be heard")
-            while (run.capture.available() < ready) {
-                if (run.capture.ended) throw CaptureEnded()
-                renew(run)
-                delay(POLL_MS)
+        if (wait <= 0) return
+        progress("$who: waiting ${fmt(run.toMs(wait.toDouble()) / 1000)} s for the new volume, latency or channel to be heard")
+        while (run.capture.available() < ready) {
+            if (run.capture.ended) throw CaptureEnded()
+            renew(run)
+            delay(POLL_MS)
+        }
+    }
+
+    /** Takes in the probes the mixer reports; the first one anchors the stream's frames to the
+     *  capture. */
+    private fun take(run: Run) {
+        while (true) {
+            val probe = mixer.poll() ?: break
+            if (run.probes.isEmpty()) {
+                val written = (probe.writtenNanos - run.capture.firstSampleNanos) * run.rate / 1_000_000_000
+                run.anchor = written - probe.startFrame
+            }
+            run.probes += probe
+        }
+    }
+
+    /** What [e] heard, as a turn's result: steady with a locked lag, or not, or nothing. */
+    private fun heardOf(e: Evidence, any: Boolean): Heard {
+        val accepted = e.accepted()
+        val level = e.levels.values.takeIf { it.isNotEmpty() }?.sorted()?.let { it[it.size / 2] }
+        return when {
+            e.lock != null -> Heard(accepted, e.program, levelDb = level, half = e.half)
+            accepted.size >= MIN_ARRIVALS -> Heard(accepted, e.program, steady = false, levelDb = level, half = e.half)
+            else -> Heard(emptyList(), e.program, any = any, half = e.half)
+        }
+    }
+
+    /** One band of a shared turn: whose arrivals it looks for, and in which half. A side that
+     *  is not [required] is only listened to while the others settle. */
+    private class Side(val spec: Spec, val half: ProbeSignal.Half, val required: Boolean = true)
+
+    /**
+     * A turn that plays the two halves of [PAIR], one per channel, with [unmute] alone unmuted,
+     * and looks for each of [sides] in its own band, as a turn alone would, without a ladder. A
+     * side is settled once [Spec.needed] of its arrivals agree, or, without a locked lag, there
+     * are enough to call it unstable; it is given up once its probes go missing at its lag
+     * ([stepDue]). The turn ends when every required side is settled or given up, or the time
+     * is up. Returns each side's evidence, and which settled.
+     */
+    private suspend fun shared(run: Run, unmute: Set<String>, sides: List<Side>): Pair<List<Evidence>, BooleanArray> {
+        val wasMuted = sides.map { run.muted.getValue(it.spec.client.id) }
+        solo(run, unmute)
+        val zeroed = unmute.any { it in run.zeroed }
+        val who = run.clients.filter { it.id in unmute }.joinToString(" and ") { it.name }
+        await(run, maxOf(run.raisedFrom, run.tagsHeardFrom, if (zeroed) run.zeroHeardFrom else 0), who)
+
+        val turnStart = run.capture.available()
+        run.capture.forget(turnStart)
+        val settled = turnStart + run.ms(TURN_SETTLE_MS)
+        val graced = wasMuted.map { turnStart + run.ms(if (it) UNMUTE_GRACE_MS else TURN_SETTLE_MS) }
+        val limit = run.ms(TURN_MS) + sides.maxOf { it.spec.lagUntil - it.spec.lagFrom }
+        val generation = mixer.playPair(PAIR.tier, PAIR.levelDbfs)
+        val evidence = sides.map { Evidence(generation, PAIR, it.spec.lock, it.half) }
+        val done = BooleanArray(sides.size)
+        val over = BooleanArray(sides.size)
+        progress(
+            sides.filter { it.required }.joinToString(" and ") {
+                "${it.spec.client.name} (${if (it.half == ProbeSignal.Half.LOW) "lower" else "upper"} half)"
+            } + ": listening for the halves of ${PAIR.tier} at ${PAIR.levelDbfs} dBFS",
+        )
+        while (true) {
+            delay(POLL_MS)
+            if (run.capture.ended) throw CaptureEnded()
+            renew(run)
+            take(run)
+            for (i in sides.indices) {
+                if (done[i] || over[i]) continue
+                val e = evidence[i]
+                val spec = sides[i].spec
+                evaluate(run, e, turnStart, settled, spec.lagFrom, spec.lagUntil)
+                val accepted = e.accepted()
+                if (agree(accepted, spec.needed, run.ms(AGREE_MS)) || e.lock == null && accepted.size >= UNSTEADY_COUNT) {
+                    done[i] = true
+                } else if (stepDue(run, e, graced[i], spec.lagFrom)) {
+                    over[i] = true
+                }
+            }
+            if (sides.indices.all { !sides[it].required || done[it] || over[it] }) break
+            if (run.capture.available() - turnStart > limit) break
+        }
+        return evidence to done
+    }
+
+    /** [a] and [b] in one turn, each on its half. Returns, per client id, the result of each
+     *  side that settled; one that did not is left out. */
+    private suspend fun pairTurn(run: Run, a: Spec, b: Spec): Map<String, Heard> {
+        val sides = listOf(a, b).map { Side(it, run.halves.getValue(it.client.id)) }
+        val (evidence, done) = shared(run, setOf(a.client.id, b.client.id), sides)
+        return sides.indices.filter { done[it] }.associate { sides[it].spec.client.id to heardOf(evidence[it], true) }
+    }
+
+    /**
+     * A trial's second look: [target] alone, tagged to the left, at the lag of [heard] with
+     * the two halves playing. Heard in the lower half and not in the upper one at its own
+     * arrivals, it follows its tag, and the memory keeps that; heard in both
+     * ([BOTH_CHANNELS_COUNT] arrivals or more), its player ignores the tag and it stays alone.
+     * Not settled in the lower half: the look alone it would have had.
+     */
+    private suspend fun trialLook(run: Run, target: CalClient, heard: Heard): Heard {
+        val half = run.ms(SEARCH_HALF_MS)
+        val lag = heard.median.roundToInt()
+        val spec = Spec(target, lag - half, lag + half, lag, KNOWN_COUNT)
+        val (evidence, done) = shared(
+            run,
+            setOf(target.id),
+            listOf(Side(spec, ProbeSignal.Half.LOW), Side(spec, ProbeSignal.Half.HIGH, required = false)),
+        )
+        val (low, high) = evidence
+        val near = run.ms(BOTH_CHANNELS_MS)
+        val both = high.lags.count { (seq, at) -> at != null && low.lags[seq]?.let { abs(it - at) <= near } == true }
+        when {
+            both >= BOTH_CHANNELS_COUNT -> runLog.w(
+                TAG,
+                "${target.name} plays both channels: heard in the upper half too at $both of its arrivals, so its " +
+                    "player does not follow its channel tag; it is measured alone",
+            )
+
+            done[0] && both == 0 -> {
+                memory?.noteFollowsTags(target.id)
+                runLog.i(TAG, "${target.name} follows its channel tag: from the next run on it may share its turns")
             }
         }
-        return collect(run, active, wasMuted, start, ladder, lagFrom, lagUntil, lock, needed)
+        return if (done[0]) heardOf(low, true) else turn(run, target, heard.program, false, lag - half, lag + half, lag, KNOWN_COUNT)
     }
 
     private suspend fun collect(
@@ -786,14 +1101,7 @@ class UltrasoundCalibrator(
             delay(POLL_MS)
             if (run.capture.ended) throw CaptureEnded()
             renew(run)
-            while (true) {
-                val probe = mixer.poll() ?: break
-                if (run.probes.isEmpty()) {
-                    val written = (probe.writtenNanos - run.capture.firstSampleNanos) * run.rate / 1_000_000_000
-                    run.anchor = written - probe.startFrame
-                }
-                run.probes += probe
-            }
+            take(run)
             evaluate(run, evidence, turnStart, settled, lagFrom, lagUntil)
             val accepted = evidence.accepted()
             if (accepted.isNotEmpty()) any = true
@@ -825,17 +1133,12 @@ class UltrasoundCalibrator(
                 break
             }
         }
-        val accepted = evidence.accepted()
-        return when {
-            evidence.lock != null -> Heard(accepted, evidence.program)
-            accepted.size >= MIN_ARRIVALS -> Heard(accepted, evidence.program, steady = false)
-            else -> Heard(emptyList(), evidence.program, any = any)
-        }
+        return heardOf(evidence, any)
     }
 
     /** Looks for the probes of [e] that the capture now covers. */
     private fun evaluate(run: Run, e: Evidence, turnStart: Int, settled: Int, lagFrom: Int, lagUntil: Int) {
-        val template = run.detector.template(e.program.tier)
+        val template = run.detector.template(e.program.tier, e.half)
         val reach = template.samples.size + run.ms(ProbeDetector.FILTER_EDGE_MS)
         val half = run.ms(SEARCH_HALF_MS)
         val available = run.capture.available()
@@ -855,9 +1158,10 @@ class UltrasoundCalibrator(
             if (center != e.center) {
                 e.center = center
                 e.lags.clear()
+                e.levels.clear()
             }
             for (seq in e.profiles.keys) {
-                if (seq !in e.lags) e.lags[seq] = listen(run, run.probe(seq), template, center, settled)
+                if (seq !in e.lags) e.lags[seq] = listen(run, e, run.probe(seq), template, center, settled)
             }
             val hits = agreeing(e.accepted(), LOCK_COUNT, run.ms(AGREE_MS)) ?: return
             e.lock = median(hits).roundToInt()
@@ -868,7 +1172,7 @@ class UltrasoundCalibrator(
             val zero = run.zero(probe)
             if (zero + lock + half <= settled) continue
             if (zero + lock + half + reach > available) break
-            e.lags[probe.seq] = listen(run, probe, template, lock, settled)
+            e.lags[probe.seq] = listen(run, e, probe, template, lock, settled)
         }
     }
 
@@ -928,17 +1232,45 @@ class UltrasoundCalibrator(
         return best
     }
 
-    /** The accepted lag of [probe] within [SEARCH_HALF_MS] of [center], or null. One log
-     *  line per probe: its tier, level and margin are what a question about a run needs. */
+    /** The accepted lag of [probe] within [SEARCH_HALF_MS] of [center], or null; its strength
+     *  goes to [e]. One log line per probe: its tier, level and margin are what a question
+     *  about a run needs. */
     private fun listen(
         run: Run,
+        e: Evidence,
         probe: ProbeMixer.Probe,
         template: ProbeDetector.Template,
         center: Int,
         settled: Int,
     ): Int? {
+        val (lag, found) = detectNear(run, probe, template, center, run.ms(SEARCH_HALF_MS), settled)
+        val level = found?.let { 20 * log10(it.gain) - probe.levelDbfs }
+        if (lag != null && level != null) e.levels[probe.seq] = level
+        val what = when {
+            found == null -> "nothing there"
+            lag == null -> "not accepted, margin ${fmt(found.marginDb)} dB"
+            else -> "lag ${fmt(run.toMs(lag.toDouble()))} ms, margin ${fmt(found.marginDb)} dB, level ${fmt(level!!)} dB"
+        }
+        val half = e.half?.let { if (it == ProbeSignal.Half.LOW) " lower half" else " upper half" } ?: ""
+        runLog.i(
+            TAG,
+            "probe ${probe.seq} ${probe.tier}$half ${probe.levelDbfs}dBFS frame ${probe.startFrame} near " +
+                "${fmt(run.toMs(center.toDouble()))} ms: $what",
+        )
+        return lag
+    }
+
+    /** The arrival of [probe] within [half] of [center] (a lag, in samples), as the detector
+     *  sees it with [template]: its lag if accepted, and what was found there. */
+    private fun detectNear(
+        run: Run,
+        probe: ProbeMixer.Probe,
+        template: ProbeDetector.Template,
+        center: Int,
+        half: Int,
+        settled: Int,
+    ): Pair<Int?, ProbeDetector.Detection?> {
         val zero = run.zero(probe)
-        val half = run.ms(SEARCH_HALF_MS)
         val from = maxOf(zero + center - half, settled)
         val until = zero + center + half
         val regionFrom =
@@ -957,18 +1289,7 @@ class UltrasoundCalibrator(
         } else {
             null
         }
-        val lag = found?.takeIf { it.accepted }?.let { it.arrival + regionFrom - zero }
-        val what = when {
-            found == null -> "nothing there"
-            lag == null -> "not accepted, margin ${fmt(found.marginDb)} dB"
-            else -> "lag ${fmt(run.toMs(lag.toDouble()))} ms, margin ${fmt(found.marginDb)} dB"
-        }
-        runLog.i(
-            TAG,
-            "probe ${probe.seq} ${probe.tier} ${probe.levelDbfs}dBFS frame ${probe.startFrame} near " +
-                "${fmt(run.toMs(center.toDouble()))} ms: $what",
-        )
-        return lag
+        return found?.takeIf { it.accepted }?.let { it.arrival + regionFrom - zero } to found
     }
 
     /**
@@ -992,11 +1313,11 @@ class UltrasoundCalibrator(
         return misses >= LADDER_MISSES
     }
 
-    /** Unmutes [active] and mutes every other client of the run; with null, unmutes all. The
-     *  mutes go first, so that two speakers are never unmuted by this. */
-    private suspend fun solo(run: Run, active: CalClient?) {
-        for (client in run.clients.sortedBy { it.id == active?.id }) {
-            val mute = active != null && client.id != active.id
+    /** Unmutes [active] (one speaker, or a pair) and mutes every other client of the run; with
+     *  null, unmutes all. The mutes go first, so that no speaker is unmuted beside them. */
+    private suspend fun solo(run: Run, active: Set<String>?) {
+        for (client in run.clients.sortedBy { active == null || it.id in active }) {
+            val mute = active != null && client.id !in active
             if (run.muted[client.id] == mute) continue
             control.sendSetVolume(client.id, muted = mute, percent = client.volumePercent)
             run.muted[client.id] = mute
@@ -1116,6 +1437,35 @@ class UltrasoundCalibrator(
          *  of the rig (owner's decision, 2026-12-10). */
         private val FIRST_CONTACT = ProbeSignal.Tier.entries.last().let { Program(it, it.maxLevelDbfs) }
 
+        /** What a shared turn plays, as two halves: the first contact's probe, the one the
+         *  half-band spike measured (rig, 2026-12-17). */
+        private val PAIR = FIRST_CONTACT
+
+        /** The channels of [setChannel]: the tags `[L]`, `[R]` and `[S]`. */
+        private const val LEFT = "left"
+        private const val RIGHT = "right"
+        private const val STEREO = "stereo"
+
+        /** The channel a client's name says it plays: its tag, stereo without one. */
+        private fun channelOf(name: String) = when (Regex("\\[([LRS])]$").find(name.trim())?.groupValues?.get(1)) {
+            "L" -> LEFT
+            "R" -> RIGHT
+            else -> STEREO
+        }
+
+        /** From the tags' writes to a shared turn. A phone's app applies a tag to its player
+         *  when the server tells it of the rename; how long that takes was not measured (rig,
+         *  2026-12-15: the switch itself leaves no break). The first shared turn comes after
+         *  the reference's, so this rarely waits. */
+        private const val CHANNEL_SETTLE_MS = 2_000
+
+        /** A trial's arrivals heard in the upper half too, within [BOTH_CHANNELS_MS] of its own
+         *  in the lower, that say its player plays both channels. The half-band spike found a
+         *  speaker's sweep in the other half's band at its own arrival in no run (rig,
+         *  2026-12-15 to 17); a speaker that plays both halves is found in both. */
+        private const val BOTH_CHANNELS_COUNT = 2
+        private const val BOTH_CHANNELS_MS = 6
+
         /** The phones put their volume back by themselves when a lease ends; the run renews
          *  it once it is [BOOST_RENEW_MS] old, checked every [POLL_MS] while it waits or
          *  listens. */
@@ -1196,6 +1546,11 @@ class UltrasoundCalibrator(
         private const val POLL_MS = 100L
 
         private fun fmt(value: Double) = String.format(Locale.US, "%.1f", value)
+
+        /** The end of a target's line: in which half of a shared turn it was heard, and how
+         *  strongly. */
+        private fun level(heard: Heard) = (heard.half?.let { ", in its pair (${if (it == ProbeSignal.Half.LOW) "lower" else "upper"} half)" } ?: "") +
+            (heard.levelDb?.let { ", level ${fmt(it)} dB" } ?: "")
 
         private fun median(values: List<Int>): Double {
             val sorted = values.sorted()

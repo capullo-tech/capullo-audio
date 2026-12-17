@@ -64,10 +64,12 @@ class ProbeDetector(
         val accepted: Boolean,
     )
 
-    private val templates = HashMap<ProbeSignal.Tier, Template>()
+    private val templates = HashMap<Pair<ProbeSignal.Tier, ProbeSignal.Half?>, Template>()
 
-    fun template(tier: ProbeSignal.Tier): Template = templates.getOrPut(tier) {
-        Template(ProbeSignal.measuredLayer(tier, sampleRate), tier.bandLoHz, tier.bandHiHz)
+    /** The template of [tier]'s probe, or of [half] of it ([ProbeSignal.Half]). */
+    fun template(tier: ProbeSignal.Tier, half: ProbeSignal.Half? = null): Template = templates.getOrPut(tier to half) {
+        val (loHz, hiHz) = ProbeSignal.bandOf(tier, half)
+        Template(ProbeSignal.measuredLayer(tier, sampleRate, half), loHz, hiHz)
     }
 
     /**
@@ -220,8 +222,8 @@ class ProbeDetector(
         const val PRE_ARRIVAL_GUARD_MS = 3
 
         /** Capture taken in on each side of what is read, for the band filter's ringing. A
-         *  guess with room: the narrowest band is 3 kHz wide, so its response is over within
-         *  a few ms. */
+         *  guess with room: the narrowest band, a half of TSIP, is 2.5 kHz wide, so its
+         *  response is over within a few ms. */
         internal const val FILTER_EDGE_MS = 20
 
         /** Butterworth order of the band limit, as `butter(6, ...)` of the lab analysis. */

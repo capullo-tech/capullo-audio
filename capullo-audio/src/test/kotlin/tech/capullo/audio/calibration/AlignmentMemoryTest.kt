@@ -49,6 +49,22 @@ class AlignmentMemoryTest {
     }
 
     @Test
+    fun `a client seen following its tag stays so across a restart and a reconnect, until start fresh`() {
+        val file = File(folder.root, "aligned.tsv")
+        FileAlignmentMemory(file).apply {
+            remember("neo", steady)
+            noteFollowsTags("neo")
+            forget("neo")
+        }
+
+        val restarted = FileAlignmentMemory(file)
+        assertTrue(restarted.followsTags("neo"))
+        assertFalse(restarted.followsTags("guer"))
+        restarted.forgetAll()
+        assertFalse(FileAlignmentMemory(file).followsTags("neo"))
+    }
+
+    @Test
     fun `the drift is read against the first measurement at a latency, and kept across a correction`() {
         fun SpeakerRecord?.then(latencyMs: Int, offsetMs: Double, atMin: Double) = SpeakerRecord.measured(this, latencyMs, ProbeSignal.Tier.TSIP, -6, offsetMs, (atMin * 60_000).toLong())
 

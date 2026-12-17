@@ -62,6 +62,44 @@ object ProbeSignal {
         fun next(): Tier? = entries.getOrNull(ordinal + 1)
     }
 
+    /**
+     * The two halves of a tier's sweep, for two speakers in one turn: one speaker plays the
+     * stream's left channel and gets [LOW], the other the right channel and gets [HIGH]
+     * ([ProbeMixer.playPair]). Each half is the tier's sweep over its own half of the band, as
+     * long as the whole and with the same edges; its detector band is the tier's band cut at the
+     * middle. Rig, 2026-12-17 (`session44-evidence-2026-12-15/HALFBAND-results.md`): with TSIP
+     * split at 14 kHz, neither half's filter found the other's probe at the other speaker's
+     * arrival in any run, and two speakers up to about 40 dB apart at the mic were both found.
+     *
+     * A half is 2 kHz wide, so its autocorrelation has a sidelobe of -19.2 dB outside
+     * +-[SIDELOBE_GUARD_MS], 0.8 dB over [MAX_SIDELOBE_DB]; still 9 dB under the detector's
+     * margin, which is what decides an arrival.
+     */
+    enum class Half {
+        LOW,
+        HIGH,
+    }
+
+    /** The sweep's frequencies of [half] of [tier]. */
+    internal fun sweepOf(tier: Tier, half: Half?): Pair<Int, Int> {
+        val mid = (tier.fromHz + tier.toHz) / 2
+        return when (half) {
+            null -> tier.fromHz to tier.toHz
+            Half.LOW -> tier.fromHz to mid
+            Half.HIGH -> mid to tier.toHz
+        }
+    }
+
+    /** The detector's band of [half] of [tier]: the tier's band, cut at the sweep's middle. */
+    internal fun bandOf(tier: Tier, half: Half?): Pair<Int, Int> {
+        val mid = (tier.fromHz + tier.toHz) / 2
+        return when (half) {
+            null -> tier.bandLoHz to tier.bandHiHz
+            Half.LOW -> tier.bandLoHz to mid
+            Half.HIGH -> mid to tier.bandHiHz
+        }
+    }
+
     /** No sidelobe of a probe's band-limited autocorrelation may be higher than this outside
      *  +-[SIDELOBE_GUARD_MS]. The lab's usable sounds measured -21 to -40 dB, the two that
      *  failed on the rig -15 dB (pew) and -0.3 dB (a bell of fixed tones). */
@@ -87,11 +125,13 @@ object ProbeSignal {
     internal const val MIN_GAP_MS = 350
     internal const val MAX_GAP_MS = 550
 
-    /** The sweep of [tier] at [sampleRate], peak 1.0: what the detector looks for. */
-    fun measuredLayer(tier: Tier, sampleRate: Int): FloatArray {
+    /** The sweep of [tier] at [sampleRate], peak 1.0: what the detector looks for. With
+     *  [half], that half of it ([Half]). */
+    fun measuredLayer(tier: Tier, sampleRate: Int, half: Half? = null): FloatArray {
+        val (fromHz, toHz) = sweepOf(tier, half)
         val n = tier.lengthMs * sampleRate / 1000
         val edge = SWEEP_EDGE_MS * sampleRate / 1000
-        val slope = (tier.toHz - tier.fromHz) / (tier.lengthMs / 1000.0)
+        val slope = (toHz - fromHz) / (tier.lengthMs / 1000.0)
         return FloatArray(n) { i ->
             val t = i.toDouble() / sampleRate
             val window = when {
@@ -99,18 +139,18 @@ object ProbeSignal {
                 i >= n - edge -> 0.5 * (1 - cos(PI * (n - 1 - i) / edge))
                 else -> 1.0
             }
-            (cos(2 * PI * (tier.fromHz * t + slope * t * t / 2)) * window).toFloat()
+            (cos(2 * PI * (fromHz * t + slope * t * t / 2)) * window).toFloat()
         }
     }
 
-    /** What the server mixes into the stream for one probe: the sweep of [tier] with its
-     *  peak at [levelDbfs]. */
-    fun render(tier: Tier, sampleRate: Int, levelDbfs: Int): FloatArray {
+    /** What the server mixes into the stream for one probe: the sweep of [tier] (or [half] of
+     *  it) with its peak at [levelDbfs]. */
+    fun render(tier: Tier, sampleRate: Int, levelDbfs: Int, half: Half? = null): FloatArray {
         require(levelDbfs in tier.startLevelDbfs..tier.maxLevelDbfs) {
             "$tier is played at ${tier.startLevelDbfs}..${tier.maxLevelDbfs} dBFS, not $levelDbfs"
         }
         require(sampleRate / 2 > tier.bandHiHz) { "$tier does not fit a $sampleRate Hz stream" }
-        val sweep = measuredLayer(tier, sampleRate)
+        val sweep = measuredLayer(tier, sampleRate, half)
         val gain = 10.0.pow(levelDbfs / 20.0).toFloat()
         for (i in sweep.indices) sweep[i] *= gain
         return sweep

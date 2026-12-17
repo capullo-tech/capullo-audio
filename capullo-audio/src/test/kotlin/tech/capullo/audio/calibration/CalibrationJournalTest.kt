@@ -59,6 +59,20 @@ class CalibrationJournalTest {
     }
 
     @Test
+    fun `recover puts back the tags of a pair a killed ultrasound run had set, and only theirs`() = runBlocking {
+        val journal = FakeJournal(
+            mapOf(
+                "ref" to snap(0),
+                "neo" to ClientSnapshot(10, 100, false, channel = "stereo"),
+                "guer" to ClientSnapshot(26, 100, false, channel = "right"),
+            ),
+        )
+        val channels = mutableListOf<Pair<String, String>>()
+        SyncCalibrator.recover(journal, { _, _ -> }, { _, _, _ -> }, setChannel = { id, channel -> channels += id to channel })
+        assertEquals(setOf("neo" to "stereo", "guer" to "right"), channels.toSet())
+    }
+
+    @Test
     fun `recover is a no-op when no run was interrupted`() = runBlocking {
         val journal = FakeJournal(null)
         val latency = mutableListOf<Pair<String, Int>>()
