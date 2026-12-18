@@ -83,8 +83,8 @@ data class SpeakerRecord(
  * against this device's) and when the user starts fresh.
  *
  * Apart from the records: the clients a run saw follow a channel tag ([followsTags]), the ones
- * that may share a turn. That is the client's app, not its output, so [forget] keeps it; only
- * [forgetAll] drops it.
+ * that may share a turn. That is the client's app, not its output or this device's, so [forget]
+ * and [forgetAll] keep it; only [forgetFollowers] drops it, when the user starts fresh.
  *
  * An implementation must never throw into a run.
  */
@@ -101,6 +101,10 @@ interface AlignmentMemory {
     fun followsTags(clientId: String): Boolean = false
 
     fun noteFollowsTags(clientId: String) {}
+
+    /** Forgets every client a run saw follow its tag: each must show it again before it shares
+     *  a turn. */
+    fun forgetFollowers() {}
 }
 
 /** [AlignmentMemory] as a TSV, one line per speaker: the client id, then the fields of its
@@ -147,10 +151,6 @@ class FileAlignmentMemory(private val file: File) : AlignmentMemory {
 
     @Synchronized
     override fun forgetAll() {
-        if (tagged.isNotEmpty()) {
-            tagged.clear()
-            writeTags()
-        }
         if (records.isEmpty()) return
         records.clear()
         write()
@@ -162,6 +162,13 @@ class FileAlignmentMemory(private val file: File) : AlignmentMemory {
     @Synchronized
     override fun noteFollowsTags(clientId: String) {
         if (tagged.add(clientId)) writeTags()
+    }
+
+    @Synchronized
+    override fun forgetFollowers() {
+        if (tagged.isEmpty()) return
+        tagged.clear()
+        writeTags()
     }
 
     private fun writeTags() {

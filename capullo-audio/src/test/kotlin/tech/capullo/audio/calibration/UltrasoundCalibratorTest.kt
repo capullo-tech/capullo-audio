@@ -323,10 +323,8 @@ class UltrasoundCalibratorTest {
         override fun forget(clientId: String) {
             known -= clientId
         }
-        override fun forgetAll() {
-            known.clear()
-            following.clear()
-        }
+        override fun forgetAll() = known.clear()
+        override fun forgetFollowers() = following.clear()
         override fun followsTags(clientId: String) = clientId in following
         override fun noteFollowsTags(clientId: String) {
             following += clientId
@@ -981,7 +979,7 @@ class UltrasoundCalibratorTest {
     }
 
     @Test
-    fun `browsers, a speaker on another tier and an odd one out keep their turns alone`() = pairScene(
+    fun `a browser pairs as a phone does, a speaker on another tier and an odd one out keep their turns alone`() = pairScene(
         box,
         Speaker("qcweb-a", lagMs = 1205.0),
         Speaker("qcweb-b", lagMs = 1215.0),
@@ -993,8 +991,11 @@ class UltrasoundCalibratorTest {
         memory.known["neo"] = record(0, ProbeSignal.Tier.AIR, -12, 3.0)
         assertEquals(Outcome.CALIBRATED, run())
 
-        assertTrue(room.channelCalls.toString(), room.channelCalls.isEmpty())
-        assertTrue(log.none { "half" in it })
+        assertTrue(log.any { "qcweb-a (lower half) and qcweb-b (upper half): listening" in it })
+        assertEquals(setOf("qcweb-a", "qcweb-b"), room.channelCalls.map { it.first }.toSet())
+        val sets = together()
+        assertTrue(sets.toString(), sets.none { it.size > 1 && ("neo" in it || "near" in it) })
+        assertEquals(listOf("stereo", "stereo"), room.channelCalls.takeLast(2).map { it.second })
     }
 
     @Test

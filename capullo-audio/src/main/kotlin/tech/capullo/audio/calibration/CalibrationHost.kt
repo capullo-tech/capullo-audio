@@ -306,20 +306,21 @@ class CalibrationHost(
         if (isRunning) forgottenDuringRun += clientId
     }
 
-    /** This device's own output changed: every speaker was measured against it. File I/O: call
-     *  off the main thread. */
+    /** This device's own output changed: every speaker was measured against it. Which speakers
+     *  follow their channel tags does not depend on it and is kept. File I/O: call off the main
+     *  thread. */
     fun forgetAllSpeakers() {
         alignment?.forgetAll()
         if (isRunning) allForgottenDuringRun = true
     }
 
     /**
-     * Start fresh: forgets what the ultrasound runs learned about every speaker and sets the
-     * latency of every connected speaker to 0, this device's own included, so that the next run
-     * measures each of them as new. Only on the device that broadcasts ([broadcasting]): the
-     * memory lives there, and a device listening to another's broadcast would reset that
-     * device's room. Not while a run is in progress. Returns true when it was started; a
-     * refusal is published on [state].
+     * Start fresh: forgets what the ultrasound runs learned about every speaker, the speakers
+     * seen to follow their channel tags included, and sets the latency of every connected
+     * speaker to 0, this device's own included, so that the next run measures each of them as
+     * new. Only on the device that broadcasts ([broadcasting]): the memory lives there, and a
+     * device listening to another's broadcast would reset that device's room. Not while a run
+     * is in progress. Returns true when it was started; a refusal is published on [state].
      */
     fun startFresh(scope: CoroutineScope, broadcasting: Boolean): Boolean {
         if (isRunning || freshJob?.isActive == true) {
@@ -336,6 +337,7 @@ class CalibrationHost(
         }
         val ids = connectedClients().map { it.id }.filterNot { it.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
         alignment?.forgetAll()
+        alignment?.forgetFollowers()
         runLog.i(TAG, "start fresh: every speaker forgotten, latency 0 for ${ids.size} speaker(s)")
         _state.value = SyncCalibrator.State.Idle
         freshJob = scope.launch {

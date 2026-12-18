@@ -49,18 +49,19 @@ class AlignmentMemoryTest {
     }
 
     @Test
-    fun `a client seen following its tag stays so across a restart and a reconnect, until start fresh`() {
+    fun `a client seen following its tag stays so across a restart, a reconnect and an output change, until start fresh`() {
         val file = File(folder.root, "aligned.tsv")
         FileAlignmentMemory(file).apply {
             remember("neo", steady)
             noteFollowsTags("neo")
             forget("neo")
+            forgetAll()
         }
 
         val restarted = FileAlignmentMemory(file)
         assertTrue(restarted.followsTags("neo"))
         assertFalse(restarted.followsTags("guer"))
-        restarted.forgetAll()
+        restarted.forgetFollowers()
         assertFalse(FileAlignmentMemory(file).followsTags("neo"))
     }
 

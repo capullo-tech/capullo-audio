@@ -79,9 +79,9 @@ import kotlin.math.roundToInt
  * speakers that are in step. So a speaker is paired only once a run has seen it alone play
  * only its channel: a target not seen yet is tagged to the left for the run, and its second
  * look, alone as before, plays the two halves; heard in the left half and not in the right one,
- * it follows its tag and the memory keeps that. Browsers are never paired: whether one switches
- * in time is not known. Every tag is put back at the end, after the unmutes, and kept in the
- * [journal].
+ * it follows its tag and the memory keeps that. Browsers too: the web client takes the tag the
+ * server gives its name and applies it to its player. Every tag is put back at the end, after
+ * the unmutes, and kept in the [journal].
  *
  * **Volume.** From the start of the run to its end, every phone (not a browser) is asked to
  * raise its media volume to the ceiling the host gives, with one lease; it is given back at
@@ -447,15 +447,14 @@ class UltrasoundCalibrator(
 
     /**
      * The targets that share their turns: those whose turns play [PAIR] anyway (a new one's
-     * first contact, or a known one recorded on it) and that follow their tags, browsers left
-     * out, two by two in the run's order; an odd one stays alone. And the trials: the others of
-     * those that have not shown yet whether they follow their tags. None without [setChannel].
+     * first contact, or a known one recorded on it) and that follow their tags, two by two in
+     * the run's order; an odd one stays alone. And the trials: the others of those that have
+     * not shown yet whether they follow their tags. None without [setChannel].
      */
     private fun plan(targets: List<CalClient>, known: Map<String, SpeakerRecord>): Pair<List<Pair<CalClient, CalClient>>, Set<String>> {
         if (setChannel == null) return emptyList<Pair<CalClient, CalClient>>() to emptySet()
         val candidates = targets.filter { target ->
-            !target.id.startsWith(SyncCalibrator.WEB_CLIENT_PREFIX) &&
-                (known[target.id]?.let { Program(it.tier, it.levelDbfs) } ?: FIRST_CONTACT) == PAIR
+            (known[target.id]?.let { Program(it.tier, it.levelDbfs) } ?: FIRST_CONTACT) == PAIR
         }
         val (proven, unproven) = candidates.partition { memory?.followsTags(it.id) == true }
         return proven.chunked(2).filter { it.size == 2 }.map { it[0] to it[1] } to unproven.map { it.id }.toSet()
