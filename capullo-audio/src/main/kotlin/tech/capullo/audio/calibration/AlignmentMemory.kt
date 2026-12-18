@@ -82,6 +82,10 @@ data class SpeakerRecord(
  * again, and [forgetAll] when this device's own output changes (every speaker is measured
  * against this device's) and when the user starts fresh.
  *
+ * Apart from the records: the clients a run saw follow a channel tag ([followsTags]), the ones
+ * that may share a turn. That is the client's app, not its output, so [forget] keeps it; only
+ * [forgetAll] drops it.
+ *
  * An implementation must never throw into a run.
  */
 interface AlignmentMemory {
@@ -92,11 +96,17 @@ interface AlignmentMemory {
     fun forget(clientId: String)
 
     fun forgetAll()
+
+    /** True when a run saw [clientId] play only the channel its tag names. */
+    fun followsTags(clientId: String): Boolean = false
+
+    fun noteFollowsTags(clientId: String) {}
 }
 
 /** [AlignmentMemory] as a TSV, one line per speaker: the client id, then the fields of its
  *  [SpeakerRecord] in their order, `-` for a drift not known yet. A line in any other shape
- *  (the two columns of before 2026-12-14) is a speaker without a record. */
+ *  (the two columns of before 2026-12-14) is a speaker without a record. The clients that
+ *  follow their tags are kept in a second file beside it, one id a line. */
 class FileAlignmentMemory(private val file: File) : AlignmentMemory {
 
     /** In app storage. */
@@ -110,6 +120,16 @@ class FileAlignmentMemory(private val file: File) : AlignmentMemory {
             Log.e(TAG, "speaker records not read: ${e.message}")
         }
         read
+    }
+
+    private val tagFile = File(file.path + ".tags")
+    private val tagged: MutableSet<String> by lazy {
+        try {
+            if (tagFile.exists()) tagFile.readLines().filter { it.isNotBlank() }.toMutableSet() else HashSet()
+        } catch (e: Exception) {
+            Log.e(TAG, "clients that follow their tags not read: ${e.message}")
+            HashSet()
+        }
     }
 
     @Synchronized
@@ -127,9 +147,29 @@ class FileAlignmentMemory(private val file: File) : AlignmentMemory {
 
     @Synchronized
     override fun forgetAll() {
+        if (tagged.isNotEmpty()) {
+            tagged.clear()
+            writeTags()
+        }
         if (records.isEmpty()) return
         records.clear()
         write()
+    }
+
+    @Synchronized
+    override fun followsTags(clientId: String) = clientId in tagged
+
+    @Synchronized
+    override fun noteFollowsTags(clientId: String) {
+        if (tagged.add(clientId)) writeTags()
+    }
+
+    private fun writeTags() {
+        try {
+            tagFile.writeText(tagged.joinToString("") { "$it\n" })
+        } catch (e: Exception) {
+            Log.e(TAG, "clients that follow their tags not written: ${e.message}")
+        }
     }
 
     private fun write() {

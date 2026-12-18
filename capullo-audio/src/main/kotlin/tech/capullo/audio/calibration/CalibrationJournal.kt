@@ -6,11 +6,16 @@ package tech.capullo.audio.calibration
  * silences the "other" clients via `Client.SetVolume`; without journaling it, a process death
  * mid-round would strand a whole room MUTED (snapserver persists client volume server-side,
  * across restarts) with no record of the originals.
+ *
+ * [channel] is the channel a speaker played before the run ("left", "right" or "stereo", its
+ * name's `[L]`/`[R]`/`[S]` tag), for one the ultrasound run tags for a pair; null for one it
+ * does not tag.
  */
 data class ClientSnapshot(
     val latencyMs: Int,
     val volumePercent: Int,
     val volumeMuted: Boolean,
+    val channel: String? = null,
 )
 
 /**

@@ -32,7 +32,9 @@ class ProbeMixer(
      * One probe in the stream. [startFrame] counts the frames that entered the server since
      * this mixer was made; [writtenNanos] is when the write that holds the first frame was
      * made, which is before it is heard by the server's buffer and the client's latency.
-     * [generation] is what [play] returned for the tier and level it was made with.
+     * [generation] is what [play] or [playPair] returned for the probe it was made with.
+     * [pair]: the left channel carries the lower half of [tier]'s sweep and the right channel
+     * the upper half ([playPair]).
      */
     class Probe(
         val seq: Int,
@@ -41,6 +43,7 @@ class ProbeMixer(
         val levelDbfs: Int,
         val startFrame: Long,
         val writtenNanos: Long,
+        val pair: Boolean = false,
     )
 
     /** Where the mixed PCM goes: the server's ring. Returns the bytes it took. */
@@ -53,10 +56,12 @@ class ProbeMixer(
         val tier: ProbeSignal.Tier,
         val levelDbfs: Int,
         val samples: ShortArray,
+        /** A pair's right channel; [samples] is then its left. Null: every channel gets [samples]. */
+        val right: ShortArray? = null,
     )
 
     private val frameBytes = channels * 2
-    private val rendered = HashMap<Pair<ProbeSignal.Tier, Int>, ShortArray>()
+    private val rendered = HashMap<Triple<ProbeSignal.Tier, Int, ProbeSignal.Half?>, ShortArray>()
     private val reports = ConcurrentLinkedQueue<Probe>()
     private var generations = 0
 
@@ -89,12 +94,29 @@ class ProbeMixer(
      */
     @Synchronized
     fun play(tier: ProbeSignal.Tier, levelDbfs: Int): Int {
-        program?.let { if (it.tier == tier && it.levelDbfs == levelDbfs) return it.generation }
-        val samples = rendered.getOrPut(tier to levelDbfs) {
-            val sweep = ProbeSignal.render(tier, sampleRate, levelDbfs)
-            ShortArray(sweep.size) { (sweep[it] * Short.MAX_VALUE).roundToInt().toShort() }
-        }
-        return Program(++generations, tier, levelDbfs, samples).also { program = it }.generation
+        program?.let { if (it.tier == tier && it.levelDbfs == levelDbfs && it.right == null) return it.generation }
+        return Program(++generations, tier, levelDbfs, pcm(tier, levelDbfs, null)).also { program = it }.generation
+    }
+
+    /**
+     * From the next probe on, play two probes at once, one per channel: the lower half of
+     * [tier]'s sweep on the left, the upper half on the right ([ProbeSignal.Half]), both at
+     * [levelDbfs] and starting at the same frame. A speaker that plays only the left channel
+     * then sounds the lower half, one that plays only the right the upper half: two speakers
+     * in one turn. Returns the generation, kept as [play] keeps it.
+     */
+    @Synchronized
+    fun playPair(tier: ProbeSignal.Tier, levelDbfs: Int): Int {
+        require(channels == 2) { "a pair needs a stereo stream" }
+        program?.let { if (it.tier == tier && it.levelDbfs == levelDbfs && it.right != null) return it.generation }
+        val left = pcm(tier, levelDbfs, ProbeSignal.Half.LOW)
+        val right = pcm(tier, levelDbfs, ProbeSignal.Half.HIGH)
+        return Program(++generations, tier, levelDbfs, left, right).also { program = it }.generation
+    }
+
+    private fun pcm(tier: ProbeSignal.Tier, levelDbfs: Int, half: ProbeSignal.Half?) = rendered.getOrPut(Triple(tier, levelDbfs, half)) {
+        val sweep = ProbeSignal.render(tier, sampleRate, levelDbfs, half)
+        ShortArray(sweep.size) { (sweep[it] * Short.MAX_VALUE).roundToInt().toShort() }
     }
 
     /** No probe starts after this. */
@@ -108,7 +130,8 @@ class ProbeMixer(
 
     /**
      * The writing thread: passes [length] bytes of 16-bit little-endian PCM at [offset] of
-     * [buffer] to [out], with the probe that is due added to every channel, and returns what
+     * [buffer] to [out], with the probe that is due added to every channel (a pair's halves, one
+     * to each), and returns what
      * [out] took. [out] may take less than it is given; the caller then comes back with the
      * rest, and gets the same samples for it, since what is added depends on the stream
      * position alone.
@@ -146,7 +169,7 @@ class ProbeMixer(
             probe = next!!
             playing = probe
             playingStart = start
-            reports += Probe(seq++, probe.generation, probe.tier, probe.levelDbfs, start, nanoTime())
+            reports += Probe(seq++, probe.generation, probe.tier, probe.levelDbfs, start, nanoTime(), pair = probe.right != null)
         }
         val from = maxOf(first, playingStart)
         val until = minOf(end, playingStart + probe.samples.size)
@@ -159,11 +182,12 @@ class ProbeMixer(
         scratch.clear()
         scratch.put(buffer.duplicate().apply { limit(offset + length).position(offset) })
         for (frame in from until until) {
-            val add = probe.samples[(frame - playingStart).toInt()]
+            val left = probe.samples[(frame - playingStart).toInt()]
+            val right = probe.right?.get((frame - playingStart).toInt()) ?: left
             val at = (frame - first).toInt() * frameBytes
             for (channel in 0 until channels) {
                 val index = at + channel * 2
-                val sum = scratch.getShort(index) + add
+                val sum = scratch.getShort(index) + if (channel == 1) right else left
                 scratch.putShort(
                     index,
                     sum.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort(),

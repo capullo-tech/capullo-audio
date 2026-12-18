@@ -6,7 +6,7 @@ import java.io.File
 
 /**
  * File-backed [CalibrationJournal] in the app's private storage. One
- * `id=latency,percent,muted` line per client; survives process death and reboots, so
+ * `id=latency,percent,muted[,channel]` line per client; survives process death and reboots, so
  * [tech.capullo.audio.calibration.SyncCalibrator.recover] can undo a run the OS killed
  * mid-flight (restoring both latency and volume). [save] reports failure so the caller can
  * abort rather than mutate un-recoverably; [load]/[clear] swallow-and-log — a read/delete
@@ -23,7 +23,7 @@ class FileCalibrationJournal(context: Context) : CalibrationJournal {
         // (our actual threat — ColorOS terminating the process, not power loss).
         file.writeText(
             originals.entries.joinToString("\n") { (id, s) ->
-                "$id=${s.latencyMs},${s.volumePercent},${s.volumeMuted}"
+                "$id=${s.latencyMs},${s.volumePercent},${s.volumeMuted}" + (s.channel?.let { ",$it" } ?: "")
             },
         )
         true
@@ -45,6 +45,7 @@ class FileCalibrationJournal(context: Context) : CalibrationJournal {
                         latencyMs = parts[0].toInt(),
                         volumePercent = parts[1].toInt(),
                         volumeMuted = parts[2].toBoolean(),
+                        channel = parts.getOrNull(3),
                     )
                 }
                 .takeIf { it.isNotEmpty() }

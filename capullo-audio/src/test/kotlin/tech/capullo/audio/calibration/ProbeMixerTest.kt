@@ -55,8 +55,8 @@ class ProbeMixerTest {
         }
     }
 
-    private fun expected(tier: ProbeSignal.Tier, levelDbfs: Int): ShortArray {
-        val sweep = ProbeSignal.render(tier, rate, levelDbfs)
+    private fun expected(tier: ProbeSignal.Tier, levelDbfs: Int, half: ProbeSignal.Half? = null): ShortArray {
+        val sweep = ProbeSignal.render(tier, rate, levelDbfs, half)
         return ShortArray(sweep.size) { (sweep[it] * Short.MAX_VALUE).roundToInt().toShort() }
     }
 
@@ -169,5 +169,29 @@ class ProbeMixerTest {
         assertArrayEquals(tsip, ShortArray(tsip.size) { sink.left(last.startFrame + it) })
         assertTrue(last.startFrame < 8L * rate)
         for (frame in last.startFrame + tsip.size until 10L * rate) assertEquals(0, sink.left(frame).toInt())
+    }
+
+    @Test
+    fun `a pair puts the lower half on the left and the upper half on the right, from the same frame`() {
+        val sink = Sink()
+        mixer.start(seed = 5)
+        val pair = mixer.playPair(ProbeSignal.Tier.TSIP, -6)
+        assertEquals(pair, mixer.playPair(ProbeSignal.Tier.TSIP, -6))
+        pump(sink, frames = 2 * rate)
+        val alone = mixer.play(ProbeSignal.Tier.TSIP, -6)
+        pump(sink, frames = 2 * rate)
+        val probes = polled()
+
+        val paired = probes.filter { it.generation == pair }
+        assertTrue(paired.isNotEmpty() && paired.all { it.pair })
+        assertTrue("a sweep alone is not the pair's", alone != pair && probes.filter { it.generation == alone }.none { it.pair })
+        val low = expected(ProbeSignal.Tier.TSIP, -6, ProbeSignal.Half.LOW)
+        val high = expected(ProbeSignal.Tier.TSIP, -6, ProbeSignal.Half.HIGH)
+        val start = paired.first().startFrame
+        assertArrayEquals(low, ShortArray(low.size) { sink.left(start + it) })
+        assertArrayEquals(high, ShortArray(high.size) { sink.right(start + it) })
+        val single = probes.first { it.generation == alone }.startFrame
+        val whole = expected(ProbeSignal.Tier.TSIP, -6)
+        assertArrayEquals(whole, ShortArray(whole.size) { sink.right(single + it) })
     }
 }
