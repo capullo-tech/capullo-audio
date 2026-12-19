@@ -29,6 +29,8 @@ import java.util.UUID
  * - Stereo / Left / Right channel routing switches live via [setChannel] without restarting audio.
  * - Pre-volume decoded PCM can be tapped dynamically via [setPcmTap] for room-mic calibration
  *   without spawning a second client or registering a phantom device on the server.
+ * - While it runs it tells the server this phone's media volume and output ([DeviceState]), so
+ *   that the broadcaster knows a phone whose volume is at 0.
  */
 class Snapclient(private val context: Context) {
 
@@ -72,6 +74,8 @@ class Snapclient(private val context: Context) {
     @Volatile private var nativeClient: SnapcastClient? = null
 
     @Volatile private var pcmTapRing: ReferencePcmRing? = null
+
+    private val deviceState = DeviceStateReporter(context) { state -> nativeClient?.setClientState(state) }
 
     val isRunning: Boolean
         get() = nativeClient?.isRunning == true
@@ -162,8 +166,12 @@ class Snapclient(private val context: Context) {
                 }
             }
             try {
+                // Before the start, so that the first hello is followed by it; the native client
+                // keeps it and sends it again after every reconnect.
+                client.setClientState(deviceState.read())
                 client.start()
                 nativeClient = client
+                deviceState.start()
                 Log.i(TAG, "Snapclient started ($uri, player=$androidPlayer, channel=$audioChannel)")
             } catch (e: Exception) {
                 Log.e(TAG, "Snapclient start failed: ${e.message}", e)
@@ -175,6 +183,7 @@ class Snapclient(private val context: Context) {
 
     /** Stops the in-process Snapcast client cleanly and releases its audio output. */
     fun stop() {
+        deviceState.stop()
         val client = synchronized(lock) {
             val c = nativeClient
             nativeClient = null

@@ -88,6 +88,14 @@ import kotlin.math.roundToInt
  * the end. The phone decides ([OsVolumeBoost]): one at volume 0 stays there, and one is never
  * made quieter. The host can switch the raise off.
  *
+ * **A phone at volume 0.** A target whose phone says that its media volume is 0
+ * ([CalClient.outputVolume]) gets no turn: a turn there costs a settle and a question to find
+ * nothing. Its latency and what the memory holds about it stay as they are, and the run ends
+ * partly done at best (owner's decision, 2026-12-19). It is muted with the others while the run
+ * goes on, because its user may turn it up meanwhile. A phone that says nothing (a browser, a
+ * build from before the report) gets its turn as before. With the reference at 0 nothing can
+ * be measured, and the run does not start.
+ *
  * Volume is not balanced here: a probe above 12 kHz says nothing about how loud a speaker is
  * to people.
  */
@@ -133,8 +141,9 @@ class UltrasoundCalibrator(
         CALIBRATED,
 
         /** At least one target is aligned or was corrected, and the rest were left out with
-         *  nothing kept: unstable, not found, lost, or one that moves by itself and was not
-         *  where the middle of its round put it at the verify. [state] names them. */
+         *  nothing kept: unstable, not found, lost, one whose phone is at volume 0, or one that
+         *  moves by itself and was not where the middle of its round put it at the verify.
+         *  [state] names them. */
         PARTLY,
 
         /** No target is aligned, a latency that was written did not hold, or the reference
@@ -172,6 +181,10 @@ class UltrasoundCalibrator(
 
         /** Found in its turn and not heard again at the end of the round. Nothing written. */
         data object Lost : Verdict()
+
+        /** Its phone says that its media volume is 0: no turn, nothing written, and what the
+         *  memory holds about it is kept. The run counts it as left out. */
+        data object VolumeZero : Verdict()
 
         /** A latency was written and did not hold or did not verify; it was put back.
          *  [unsteady]: a speaker that moves by itself, set to the middle of its round, and not
@@ -242,6 +255,9 @@ class UltrasoundCalibrator(
         val capture: CaptureStream,
         /** As the run measures them: a new speaker's latency is 0 once it was written. */
         var clients: List<CalClient>,
+        /** The targets whose phones say that their media volume is 0: muted with the others
+         *  for the run, and never given a turn. */
+        val silent: List<CalClient>,
         /** Client id to its record, for the known speakers. */
         val known: Map<String, SpeakerRecord>,
         /** The targets that share their turns, left first. */
@@ -252,10 +268,10 @@ class UltrasoundCalibrator(
         val rate = capture.sampleRate
         val detector = ProbeDetector(rate)
         val probes = ArrayList<ProbeMixer.Probe>()
-        val muted = clients.associate { it.id to false }.toMutableMap()
+        val muted = (clients + silent).associate { it.id to false }.toMutableMap()
 
         /** The latency of each client before the run. */
-        val before = clients.associate { it.id to it.latencyMs }
+        val before = (clients + silent).associate { it.id to it.latencyMs }
 
         /** Each paired target's half of the probe and its partner. */
         val halves = pairs.flatMap { (l, r) -> listOf(l.id to ProbeSignal.Half.LOW, r.id to ProbeSignal.Half.HIGH) }.toMap()
@@ -320,8 +336,8 @@ class UltrasoundCalibrator(
 
     /**
      * Calibrates [connectedClients]: the first is the reference, whose latency is changed only
-     * to 0 when it is new. Muted targets are left alone. On every way out, the mutes and the
-     * phones' volumes are as before.
+     * to 0 when it is new. Muted targets are left alone, and one whose phone says that its media
+     * volume is 0 gets no turn. On every way out, the mutes and the phones' volumes are as before.
      */
     suspend fun calibrate(connectedClients: List<CalClient>): Outcome {
         val present = connectedClients.filterNot { it.id.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
@@ -332,11 +348,24 @@ class UltrasoundCalibrator(
                     "against it, so unmute it and run again",
             )
         }
-        val targets = present.drop(1).filterNot { it.muted }
+        if (reference.outputVolume == 0) {
+            return refuse(
+                "the media volume of ${reference.name}, the reference speaker, is 0: everything " +
+                    "is measured against it, so turn it up and run again",
+            )
+        }
         val skipped = present.drop(1).filter { it.muted }
+        val (silent, targets) = present.drop(1).filterNot { it.muted }.partition { it.outputVolume == 0 }
         val note = if (skipped.isEmpty()) "" else "; skipped (muted): " + skipped.joinToString { it.name }
         if (targets.isEmpty()) {
-            return refuse("no unmuted speaker to calibrate against ${reference.name}$note")
+            return refuse(
+                if (silent.isEmpty()) {
+                    "no unmuted speaker to calibrate against ${reference.name}$note"
+                } else {
+                    "no speaker to calibrate against ${reference.name}: the media volume of " +
+                        "${silent.joinToString { it.name }} is 0, so turn it up and run again$note"
+                },
+            )
         }
         val clients = listOf(reference) + targets
 
@@ -353,6 +382,7 @@ class UltrasoundCalibrator(
             TAG,
             "ultrasound run starts (seed $seed), reference first: " +
                 clients.joinToString { "${it.name} ${it.latencyMs}ms ${if (it.id in known) "known" else "new"}" } +
+                (if (silent.isEmpty()) "" else "; no turn (media volume 0): " + silent.joinToString { it.name }) +
                 note,
         )
         _verdicts.clear()
@@ -362,7 +392,7 @@ class UltrasoundCalibrator(
         // would leave the room muted but for one speaker, and a pair tagged to one channel.
         val tagged = pairs.flatMap { it.toList() }.map { it.id }.toSet() + trials
         if (journal != null && !journal.save(
-                clients.associate {
+                (clients + silent).associate {
                     it.id to ClientSnapshot(it.latencyMs, it.volumePercent, it.muted, channelOf(it.name).takeIf { _ -> it.id in tagged })
                 },
             )
@@ -374,7 +404,7 @@ class UltrasoundCalibrator(
             journal?.clear()
             return refuse("the microphone could not be opened")
         }
-        val run = Run(capture, clients, known, pairs, trials)
+        val run = Run(capture, clients, silent, known, pairs, trials)
         var outcome = Outcome.FAILED
         var cancelled = false
         try {
@@ -402,11 +432,12 @@ class UltrasoundCalibrator(
                 if (cancelled) {
                     // As [SyncCalibrator]'s cancelled run: a write that has to wait is where a
                     // cancelled coroutine stops, so every client is written back blindly.
-                    runLog.w(TAG, "run cancelled: ${clients.size} client(s) go back to their pre-run state")
+                    runLog.w(TAG, "run cancelled: ${clients.size + silent.size} client(s) go back to their pre-run state")
                     clients.forEach {
                         control.sendSetLatency(it.id, it.latencyMs)
                         control.sendSetVolume(it.id, muted = false, percent = it.volumePercent)
                     }
+                    silent.forEach { control.sendSetVolume(it.id, muted = false, percent = it.volumePercent) }
                     untag(run)
                     journal?.clear()
                     fail("stopped; latencies and volumes are as before the run")
@@ -624,6 +655,7 @@ class UltrasoundCalibrator(
             }
         }
         if (corrections.isNotEmpty()) correct(run, reference, referenceHeard, toCorrect, corrections)
+        run.silent.forEach { _verdicts[it.id] = Verdict.VolumeZero }
 
         val good = _verdicts.values.count { it is Verdict.Aligned || it is Verdict.Corrected }
         // A new reference keeps its 0 when a target was aligned against it.
@@ -634,7 +666,7 @@ class UltrasoundCalibrator(
             good > 0 && _verdicts.values.none { it is Verdict.Failed && !it.unsteady } -> Outcome.PARTLY
             else -> Outcome.FAILED
         }
-        val summary = targets.joinToString("; ") { describe(run, it, _verdicts.getValue(it.id)) } + note
+        val summary = (targets + run.silent).joinToString("; ") { describe(run, it, _verdicts.getValue(it.id)) } + note
         when (outcome) {
             Outcome.CALIBRATED -> {
                 runLog.i(TAG, "done: $summary")
@@ -1312,10 +1344,11 @@ class UltrasoundCalibrator(
         return misses >= LADDER_MISSES
     }
 
-    /** Unmutes [active] (one speaker, or a pair) and mutes every other client of the run; with
-     *  null, unmutes all. The mutes go first, so that no speaker is unmuted beside them. */
+    /** Unmutes [active] (one speaker, or a pair) and mutes every other client of the run, the
+     *  silent ones included; with null, unmutes all. The mutes go first, so that no speaker is
+     *  unmuted beside them. */
     private suspend fun solo(run: Run, active: Set<String>?) {
-        for (client in run.clients.sortedBy { active == null || it.id in active }) {
+        for (client in (run.clients + run.silent).sortedBy { active == null || it.id in active }) {
             val mute = active != null && client.id !in active
             if (run.muted[client.id] == mute) continue
             control.sendSetVolume(client.id, muted = mute, percent = client.volumePercent)
@@ -1377,6 +1410,8 @@ class UltrasoundCalibrator(
                     "or too far; nothing written"
 
             Verdict.Lost -> "found in its turn and not heard again at the end of the round; nothing written"
+
+            Verdict.VolumeZero -> "skipped: its media volume is 0"
 
             is Verdict.Failed -> verdict.reason
         }

@@ -125,4 +125,49 @@ class SnapcastJSONRPCResponseTest {
         assertEquals("abc", notification.params.clientId)
         assertEquals(5, notification.params.latency)
     }
+
+    /** The client JSON and the two notifications as the fork's snapserver sends them
+     *  (capullo-tech/snapcast #9, `doc/json_rpc_api/control.md`). */
+    @Test
+    fun `a client's state and channel decode, and a client without them reads as before`() {
+        val host = """{"arch":"arm64-v8a","ip":"","mac":"","name":"phone","os":"Android 15"}"""
+        fun client(id: String, config: String, state: String) = """
+            {"config":{"instance":1,"latency":0,"name":"",$config"volume":{"muted":false,"percent":100}},
+            "connected":true,"host":$host,"id":"$id","lastSeen":{"sec":1,"usec":2},
+            "snapclient":{"name":"Snapclient","protocolVersion":2,"version":"0.34.0"}$state}
+        """.trimIndent()
+        val reporting = client("a", """"channel":"left",""", ""","state":{"outputVolume":0,"output":{"type":"bluetooth","name":"Guer"}}""")
+        // Whatever a client sent is kept by the server: values of another type read as none.
+        val odd = client("b", "", ""","state":{"outputVolume":"loud","output":7,"more":[1]}""")
+        val raw = """
+            {"id":3,"jsonrpc":"2.0","result":{"server":{
+                "groups":[{"clients":[$reporting,${client("c", "", "")},$odd],"id":"g","muted":false,"name":"","stream_id":"s"}],
+                "server":{"host":$host,"snapserver":{"controlProtocolVersion":1,"name":"Snapserver","protocolVersion":1,"version":"0.34.0"}},
+                "streams":[]
+            }}}
+        """.trimIndent()
+        val (a, c, b) = (decode(raw) as ServerGetStatusResponse).result.server.groups.single().clients
+
+        assertEquals("left", a.config.channel)
+        assertEquals(DeviceState(outputVolume = 0, outputType = DeviceState.BLUETOOTH, outputName = "Guer"), a.deviceState)
+        assertEquals("", c.config.channel)
+        assertNull(c.state)
+        assertEquals(DeviceState(), c.deviceState)
+        assertEquals(DeviceState(), b.deviceState)
+    }
+
+    @Test
+    fun `the state and channel notifications decode`() {
+        val state = decode(
+            """{"jsonrpc":"2.0","method":"Client.OnStateChanged","params":{"id":"abc","state":{"outputVolume":40,"output":{"type":"speaker"}}}}""",
+        ) as ClientOnStateChanged
+        assertEquals("abc", state.params.clientId)
+        assertEquals(DeviceState(outputVolume = 40, outputType = DeviceState.SPEAKER), DeviceState.from(state.params.state))
+
+        val channel = decode(
+            """{"jsonrpc":"2.0","method":"Client.OnChannelChanged","params":{"id":"abc","channel":"right"}}""",
+        ) as ClientOnChannelChanged
+        assertEquals("abc", channel.params.clientId)
+        assertEquals("right", channel.params.channel)
+    }
 }

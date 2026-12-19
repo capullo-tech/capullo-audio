@@ -35,14 +35,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tech.capullo.audio.snapcast.Group
+import tech.capullo.audio.snapcast.deviceState
 import tech.capullo.audio.snapcast.isLocal
 import kotlin.math.PI
 import kotlin.math.abs
@@ -462,8 +466,11 @@ fun SnapcastControlSheet(
                     // concept, so this UI gate is the enforcement for our own clients.
                     val isSelf = client.isLocal(localClientId)
                     val editable = !(isStreamLocked && !isBroadcaster && !isSelf)
+                    val deviceState = client.deviceState
                     ClientCard(
                         name = displayName,
+                        output = deviceState.outputLabel,
+                        volumeZero = deviceState.outputVolume == 0,
                         channelTag = channelTag,
                         muted = client.config.volume.muted,
                         volume = (dragClientVols[client.id]?.toFloat() ?: client.config.volume.percent.toFloat()) / 100f,
@@ -509,6 +516,11 @@ fun SnapcastControlSheet(
 @Composable
 private fun ClientCard(
     name: String,
+    // What the client's phone reports about itself, shown after the name: where it plays, and
+    // that its media volume is 0 (nothing the server sends is heard then). Null and false for a
+    // client that reports nothing. The web player shows the same (`cState` in its index.html).
+    output: String? = null,
+    volumeZero: Boolean = false,
     channelTag: String?,
     muted: Boolean,
     volume: Float,
@@ -543,10 +555,22 @@ private fun ClientCard(
                     Text(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, top = 14.dp, end = 16.dp)
+                            // The channel badge (28 dp, 12 dp from the edge) lies over the end
+                            // of this line: the name keeps clear of it and scrolls sooner.
+                            .padding(start = 16.dp, top = 14.dp, end = if (channelTag != null) 48.dp else 16.dp)
                             // long names scroll instead of truncating (web parity)
                             .basicMarquee(iterations = Int.MAX_VALUE),
-                        text = name,
+                        text = buildAnnotatedString {
+                            append(name)
+                            if (output != null) {
+                                withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                                    append(" · $output")
+                                }
+                            }
+                            if (volumeZero) {
+                                withStyle(SpanStyle(color = MaterialTheme.colorScheme.error)) { append(" · volume 0") }
+                            }
+                        },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
                         maxLines = 1,
                     )
