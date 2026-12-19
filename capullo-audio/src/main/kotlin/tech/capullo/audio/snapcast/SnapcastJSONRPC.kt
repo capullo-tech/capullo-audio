@@ -49,9 +49,30 @@ data class Client(
     val id: String,
     val lastSeen: LastSeen,
     val snapclient: SnapClient,
+    /**
+     * What the client reported about itself in this connection, as it sent it: the server
+     * keeps it without reading it, and leaves the key out when there is none (a browser, an
+     * older client, an older server). Read it through [deviceState], never by key: it is
+     * whatever that client chose to send.
+     */
+    val state: JsonObject? = null,
 )
 
-@Serializable data class ClientConfig(val instance: Int, val latency: Int, val name: String, val volume: Volume)
+/** [Client.state] as a phone of this library reports it; every field null without a report. */
+val Client.deviceState: DeviceState get() = DeviceState.from(state)
+
+/**
+ * [channel]: the channel a controller set with `Client.SetChannel`, "stereo", "left" or
+ * "right"; empty when none was set (the client then plays what its name's tag says).
+ */
+@Serializable
+data class ClientConfig(
+    val instance: Int,
+    val latency: Int,
+    val name: String,
+    val volume: Volume,
+    val channel: String = "",
+)
 
 @Serializable data class ClientParams(val client: Client, val id: String)
 
@@ -196,6 +217,16 @@ abstract class Notification : SnapcastJSONRPCResponse() {
 
 @Serializable data class ClientOnNameChanged(override val jsonrpc: String, override val method: String, val params: NameChangedParams) : Notification()
 
+/** Sent when a client reports another state. The server empties a client's state when it says
+ *  hello and when it disconnects, and tells that with `Client.OnConnect`/`OnDisconnect` alone. */
+@Serializable data class ClientStateParams(@SerialName("id") val clientId: String, val state: JsonObject)
+
+@Serializable data class ClientOnStateChanged(override val jsonrpc: String, override val method: String, val params: ClientStateParams) : Notification()
+
+@Serializable data class ClientChannelParams(@SerialName("id") val clientId: String, val channel: String)
+
+@Serializable data class ClientOnChannelChanged(override val jsonrpc: String, override val method: String, val params: ClientChannelParams) : Notification()
+
 @Serializable data class ServerOnUpdate(override val jsonrpc: String, override val method: String, val params: ServerStatusResult) : Notification()
 
 @Serializable data class StreamOnProperties(override val jsonrpc: String, override val method: String, val params: StreamPropertiesParams) : Notification()
@@ -258,6 +289,8 @@ object NotificationSerializer : JsonContentPolymorphicSerializer<Notification>(N
         "\"Client.OnDisconnect\"" -> ClientOnDisconnect.serializer()
         "\"Client.OnConnect\"" -> ClientOnConnect.serializer()
         "\"Client.OnNameChanged\"" -> ClientOnNameChanged.serializer()
+        "\"Client.OnStateChanged\"" -> ClientOnStateChanged.serializer()
+        "\"Client.OnChannelChanged\"" -> ClientOnChannelChanged.serializer()
         "\"Stream.OnProperties\"" -> StreamOnProperties.serializer()
         else -> GenericNotification.serializer()
     }

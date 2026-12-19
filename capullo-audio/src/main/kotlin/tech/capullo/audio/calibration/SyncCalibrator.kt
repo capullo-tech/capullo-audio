@@ -101,6 +101,10 @@ class SyncCalibrator(
         val latencyMs: Int,
         val volumePercent: Int,
         val muted: Boolean,
+        /** The media volume its phone reports for itself, in percent
+         *  ([tech.capullo.audio.snapcast.DeviceState.outputVolume]); null when it reports none.
+         *  The ultrasound run gives a target at 0 no turn; the music run does not read it. */
+        val outputVolume: Int? = null,
     )
 
     sealed class State {

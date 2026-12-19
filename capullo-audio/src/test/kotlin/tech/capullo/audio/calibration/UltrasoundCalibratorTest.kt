@@ -60,6 +60,8 @@ class UltrasoundCalibratorTest {
         val followsChannel: Boolean = true,
         /** Its name's tag before the run, "left", "right" or "stereo". */
         val initialChannel: String = "stereo",
+        /** The media volume its phone reports, in percent. Null: it reports none. */
+        val reportsVolume: Int? = null,
     ) {
         var latencyMs = initialLatencyMs
         var muted = initiallyMuted
@@ -362,7 +364,14 @@ class UltrasoundCalibratorTest {
             seed = 42,
         )
         val clients = speakers.map {
-            CalClient(it.id, if (it.initialChannel == "stereo") it.id else it.name, latencyMs = it.initialLatencyMs, volumePercent = 100, muted = it.initiallyMuted)
+            CalClient(
+                it.id,
+                if (it.initialChannel == "stereo") it.id else it.name,
+                latencyMs = it.initialLatencyMs,
+                volumePercent = 100,
+                muted = it.initiallyMuted,
+                outputVolume = it.reportsVolume,
+            )
         }
         suspend fun run() = calibrator.calibrate(clients)
 
@@ -723,6 +732,50 @@ class UltrasoundCalibratorTest {
         assertTrue(room.volumeCalls.none { it.first == "off" })
         assertTrue((calibrator.state.value as SyncCalibrator.State.Done).summary.endsWith("skipped (muted): off"))
         assertRoomAsBefore("late")
+    }
+
+    @Test
+    fun `a target whose phone says its volume is 0 gets no turn, keeps its latency and its record, and the run is partly done`() = scene(
+        box,
+        // It plays all the same: its user may turn it up while the run goes on.
+        Speaker("zero", lagMs = 1400.0, initialLatencyMs = 40, reportsVolume = 0),
+        Speaker("late", lagMs = 1260.0),
+    ) {
+        val tier = ProbeSignal.Tier.entries.last()
+        val kept = record(40, tier, tier.maxLevelDbfs, 3.0)
+        memory.known["zero"] = kept
+
+        assertEquals(Outcome.PARTLY, run())
+
+        assertEquals(Verdict.VolumeZero, verdict("zero"))
+        assertTrue(verdict("late") is Verdict.Corrected)
+        // Muted with the others for the run and unmuted with them at its end, no turn between.
+        assertEquals(listOf(true, false), room.volumeCalls.filter { it.first == "zero" }.map { it.second })
+        assertTrue("its mute must be in the journal", "zero" in journal.last!!)
+        assertTrue(room.latencyCalls.none { it.first == "zero" })
+        assertTrue(room.boosts.none { "zero" in it })
+        assertEquals(kept, memory.known["zero"])
+        val summary = (calibrator.state.value as SyncCalibrator.State.Partly).summary
+        assertTrue(summary, summary.endsWith("zero: skipped: its media volume is 0"))
+        assertRoomAsBefore("late")
+    }
+
+    @Test
+    fun `nothing is touched when every target, or the reference, says its volume is 0`() = runTest {
+        val targets = Scene(this, box, Speaker("zero", lagMs = 1260.0, reportsVolume = 0), Speaker("off", lagMs = 1300.0, initiallyMuted = true))
+        assertEquals(Outcome.FAILED, targets.run())
+        assertFalse(targets.room.opened)
+        assertTrue(targets.room.volumeCalls.isEmpty())
+        assertNull(targets.journal.last)
+        val noTarget = (targets.calibrator.state.value as SyncCalibrator.State.Failed).reason
+        assertTrue(noTarget, "the media volume of zero is 0" in noTarget && noTarget.endsWith("skipped (muted): off"))
+
+        val reference = Scene(this, Speaker("box", lagMs = 1200.0, reportsVolume = 0), Speaker("late", lagMs = 1260.0))
+        assertEquals(Outcome.FAILED, reference.run())
+        assertFalse(reference.room.opened)
+        assertTrue(reference.room.volumeCalls.isEmpty())
+        val noReference = (reference.calibrator.state.value as SyncCalibrator.State.Failed).reason
+        assertTrue(noReference, "the media volume of box, the reference speaker, is 0" in noReference)
     }
 
     @Test

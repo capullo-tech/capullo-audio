@@ -32,61 +32,63 @@ public class AudioRouteMonitor(
     private val audioManager =
         context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-    private val _route = MutableStateFlow(computeRoute())
+    private val _route = MutableStateFlow(audioManager.outputRoute())
     public val route: StateFlow<OutputRoute> = _route.asStateFlow()
 
     private val callback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-            _route.value = computeRoute()
+            _route.value = audioManager.outputRoute()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-            _route.value = computeRoute()
+            _route.value = audioManager.outputRoute()
         }
     }
 
     /** Begin observing route changes. Emits the current route immediately via the StateFlow. */
     public fun start() {
         audioManager.registerAudioDeviceCallback(callback, handler)
-        _route.value = computeRoute()
+        _route.value = audioManager.outputRoute()
     }
 
     public fun stop() {
         audioManager.unregisterAudioDeviceCallback(callback)
     }
+}
 
-    private fun computeRoute(): OutputRoute {
-        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        // Highest-priority connected output wins - the sink media actually plays through.
-        val chosen = outputs.maxByOrNull { priority(it.type) } ?: return OutputRoute.BUILTIN
-        return when {
-            isBluetoothOutput(chosen.type) -> {
-                val name = chosen.productName?.toString()?.trim().orEmpty()
-                val addr = runCatching { bluetoothAddress(chosen) }.getOrDefault("")
-                val id = addr.ifBlank { name }.ifBlank { "unknown" }
-                OutputRoute("bt:$id", OutputRoute.Kind.BLUETOOTH, name.ifBlank { "Bluetooth" })
-            }
-            isWiredOutput(chosen.type) ->
-                OutputRoute("wired", OutputRoute.Kind.WIRED, "Wired")
-            chosen.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-                chosen.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ->
-                OutputRoute.BUILTIN
-            else ->
-                OutputRoute("other:${chosen.type}", OutputRoute.Kind.OTHER, "Other")
+/** The output this device's media plays through, by the rule of [AudioRouteMonitor]. Also read
+ *  by [tech.capullo.audio.snapcast.DeviceStateReporter]. */
+internal fun AudioManager.outputRoute(): OutputRoute {
+    val outputs = getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    // Highest-priority connected output wins - the sink media actually plays through.
+    val chosen = outputs.maxByOrNull { priority(it.type) } ?: return OutputRoute.BUILTIN
+    return when {
+        isBluetoothOutput(chosen.type) -> {
+            val name = chosen.productName?.toString()?.trim().orEmpty()
+            val addr = runCatching { bluetoothAddress(chosen) }.getOrDefault("")
+            val id = addr.ifBlank { name }.ifBlank { "unknown" }
+            OutputRoute("bt:$id", OutputRoute.Kind.BLUETOOTH, name.ifBlank { "Bluetooth" })
         }
+        isWiredOutput(chosen.type) ->
+            OutputRoute("wired", OutputRoute.Kind.WIRED, "Wired")
+        chosen.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            chosen.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ->
+            OutputRoute.BUILTIN
+        else ->
+            OutputRoute("other:${chosen.type}", OutputRoute.Kind.OTHER, "Other")
     }
+}
 
-    // AudioDeviceInfo.getAddress is API 28. The guard said N, so on 24 to 27 the call was missing
-    // and only the caller's runCatching turned that into the same empty address.
-    private fun bluetoothAddress(device: AudioDeviceInfo): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address?.trim().orEmpty() else ""
+// AudioDeviceInfo.getAddress is API 28. The guard said N, so on 24 to 27 the call was missing
+// and only the caller's runCatching turned that into the same empty address.
+private fun bluetoothAddress(device: AudioDeviceInfo): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) device.address?.trim().orEmpty() else ""
 
-    private fun priority(type: Int): Int = when {
-        isBluetoothOutput(type) -> 3
-        isWiredOutput(type) -> 2
-        type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-            type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> 1
-        else -> 0
-    }
+private fun priority(type: Int): Int = when {
+    isBluetoothOutput(type) -> 3
+    isWiredOutput(type) -> 2
+    type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+        type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> 1
+    else -> 0
 }
 
 /** A Bluetooth output that carries media: A2DP, and LE Audio from API 31. Not SCO, the link for

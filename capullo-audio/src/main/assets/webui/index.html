@@ -255,8 +255,10 @@ header{
 #qrov .qurl{color:#E4E7F2;font-size:.85rem}
 #grp-pct{min-width:36px;text-align:right;font-size:.78rem;color:#98A0B8}
 
-/* Cards - no overflow:hidden so badge is never clipped, card clips via clip-path instead */
-#card-grid{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+/* Cards - no overflow:hidden so badge is never clipped, card clips via clip-path instead.
+   minmax(0,..): a long name must not widen its column (the grid then ran past the screen);
+   it scrolls inside its card instead. */
+#card-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:11px}
 .cc{
   background:#232838;
   border-radius:20px 20px 20px 6px;
@@ -274,6 +276,8 @@ header{
 .kc{width:100%;aspect-ratio:1;touch-action:none;cursor:pointer;display:block}
 /* Badge sits OUTSIDE clip-path by being absolutely placed at card level with overflow:visible */
 .cc-wrap{position:relative}
+/* The badge lies over the right end of the name: a tagged card's name keeps clear of it */
+.cc-wrap.tagged .cn{padding-right:40px}
 .cb{
   position:absolute;top:8px;right:8px;
   width:26px;height:26px;border-radius:50%;
@@ -1199,6 +1203,11 @@ function onNotif(m) {
     case 'Client.OnConnect':
     case 'Client.OnDisconnect':
     case 'Client.OnNameChanged':  rpc('Server.GetStatus', {}); break;
+    case 'Client.OnStateChanged': {
+      const c = S.clients[m.params.id];
+      if (c) { c.state = m.params.state; updateCard(c); }
+      break;
+    }
   }
 }
 
@@ -1804,6 +1813,12 @@ const openModal  = () => {
   $('modal').hidden = false; document.body.style.overflow = 'hidden';
   document.querySelector('.msheet').classList.remove('full');
   autoExpandSheet();
+  // Cards are built while the sheet is hidden, where a name measures 0 wide and is never set
+  // to scroll: measure each name again now that it has its width.
+  for (const c of Object.values(S.clients)) {
+    const nm = findWrap(c.id)?.querySelector('.cn');
+    if (nm && !nm.querySelector('input')) { nm.dataset.mq = ''; setCardName(nm, cLabel(c)); }
+  }
 };
 const closeModal = () => {
   $('modal').hidden = true; document.body.style.overflow = '';
@@ -1942,6 +1957,18 @@ function webResetAll() {
 const cName  = c => { const r = rawName(c), m = r.match(/\s*\[([LRS])\]$/); return m ? (r.replace(/\s*\[[LRS]\]$/, '').trim() || c.host.name || c.host.ip) : r; };
 const cTag   = c => { const m = rawName(c).match(/\s*\[([LRS])\]$/); return m ? m[1] : null; };
 const rawName= c => c.config.name || c.host.name || c.host.ip;
+// What a phone reports about its own output (its snapclient's `state` on the server), shown
+// after its name: where it plays, and that its media volume is 0, when nothing the server sends
+// is heard. Empty for a client that reports nothing (a browser, an older app). The object is
+// whatever that client sent, so every key is checked. The app's card shows the same
+// (DeviceState.outputLabel and ClientCard in capullo-audio).
+const cState = c => {
+  const s = c.state || {}, o = (s.output && typeof s.output === 'object') ? s.output : {};
+  const out = o.type === 'speaker' ? 'speaker' : o.type === 'wired' ? 'wired'
+    : o.type === 'bluetooth' ? ((typeof o.name === 'string' && o.name) || 'Bluetooth') : '';
+  return (out ? ' · ' + out : '') + (s.outputVolume === 0 ? ' · volume 0' : '');
+};
+const cLabel = c => cName(c) + cState(c);
 
 // Card names marquee like the app's (homogenized behavior): static when it
 // fits, two-halves loop when it overflows.
@@ -1975,7 +2002,7 @@ function makeCard(c) {
   card.className = 'cc';
 
   const nm = document.createElement('div'); nm.className = 'cn';
-  setCardName(nm, cName(c));
+  setCardName(nm, cLabel(c));
   if (c.id === CLIENT_ID) {
     // Only our own card is renameable - tap the name for an inline editor.
     // No prompt(): it blocks the JS thread, which starves the audio buffer
@@ -1993,7 +2020,7 @@ function makeCard(c) {
       const commit = () => {
         const v = inp.value.trim();
         const cl = S.clients[c.id];
-        setCardName(nm, cl ? cName(cl) : '');
+        setCardName(nm, cl ? cLabel(cl) : '');
         if (v && v !== QC.name) setOwnName(v, QC.chan);
       };
       inp.addEventListener('keydown', ev => {
@@ -2044,8 +2071,10 @@ function makeBadge(cid, tag) {
 function updateCard(c) {
   const wrap = findWrap(c.id); if (!wrap) return;
   const nmEl = wrap.querySelector('.cn');
-  if (!nmEl.querySelector('input')) setCardName(nmEl, cName(c));  // don't clobber inline editor
   const tag = cTag(c);
+  // The name's room depends on the badge (.tagged): measure it again when that changes.
+  if (wrap.classList.contains('tagged') !== !!tag) { wrap.classList.toggle('tagged', !!tag); nmEl.dataset.mq = ''; }
+  if (!nmEl.querySelector('input')) setCardName(nmEl, cLabel(c));  // don't clobber inline editor
   let b = wrap.querySelector('.cb');
   if (tag) {
     if (!b) { b = makeBadge(c.id, tag); wrap.appendChild(b); }
