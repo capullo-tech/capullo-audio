@@ -3,7 +3,10 @@ package tech.capullo.audio.calibration
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 /**
  * Pins the crash-recovery contract: an interrupted run leaves originals journaled, and
@@ -11,6 +14,9 @@ import org.junit.Test
  * a finished run leaves nothing to recover.
  */
 class CalibrationJournalTest {
+
+    @get:Rule
+    val folder = TemporaryFolder()
 
     /** In-memory journal standing in for the host's file-backed one. */
     private class FakeJournal(var stored: Map<String, ClientSnapshot>? = null) : CalibrationJournal {
@@ -59,17 +65,20 @@ class CalibrationJournalTest {
     }
 
     @Test
-    fun `recover puts back the tags of a pair a killed ultrasound run had set, and only theirs`() = runBlocking {
-        val journal = FakeJournal(
-            mapOf(
-                "ref" to snap(0),
-                "neo" to ClientSnapshot(10, 100, false, channel = "stereo"),
-                "guer" to ClientSnapshot(26, 100, false, channel = "right"),
-            ),
-        )
-        val channels = mutableListOf<Pair<String, String>>()
-        SyncCalibrator.recover(journal, { _, _ -> }, { _, _, _ -> }, setChannel = { id, channel -> channels += id to channel })
-        assertEquals(setOf("neo" to "stereo", "guer" to "right"), channels.toSet())
+    fun `a journal an older build wrote with channel tags is recovered for latency and volume`() = runBlocking {
+        // The paired ultrasound run of before 2026-12-21 journaled a tagged client's channel.
+        val file = File(folder.root, "calibration_journal").apply {
+            writeText("ref=0,100,false\nneo=10,100,false,stereo\nguer=26,80,false,right")
+        }
+        val journal = FileCalibrationJournal(file)
+        val latency = mutableListOf<Pair<String, Int>>()
+        val volume = mutableListOf<Triple<String, Boolean, Int>>()
+        val restored = SyncCalibrator.recover(journal, { id, v -> latency += id to v }, { id, m, p -> volume += Triple(id, m, p) })
+
+        assertEquals(setOf("ref", "neo", "guer"), restored.toSet())
+        assertEquals(setOf("ref" to 0, "neo" to 10, "guer" to 26), latency.toSet())
+        assertEquals(setOf(Triple("ref", false, 100), Triple("neo", false, 100), Triple("guer", false, 80)), volume.toSet())
+        assertTrue("journal must be cleared after recovery", !file.exists())
     }
 
     @Test

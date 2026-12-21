@@ -91,14 +91,6 @@ class CalibrationHost(
     /** The media volume an ultrasound run asks every phone for, in percent: the app's setting.
      *  Read at the start of each run. */
     private val boostCeilingPercent: () -> Int = { UltrasoundCalibrator.DEFAULT_BOOST_CEILING_PERCENT },
-    /**
-     * Sets a client to play only the stream's "left" or "right" channel, or "stereo", as the
-     * app's own channel control does (its name's `[L]`/`[R]`/`[S]` tag, and this device's player
-     * directly for its own client), sent in order on the control connection. With it, an
-     * ultrasound run measures two speakers per turn ([UltrasoundCalibrator]); a crash recovery
-     * puts their tags back. Null: one speaker per turn.
-     */
-    private val setChannel: (suspend (clientId: String, channel: String) -> Unit)? = null,
 ) {
 
     /** Arms a reference PCM source, returning the action that disarms it, or null when this device
@@ -218,7 +210,6 @@ class CalibrationHost(
                 raiseVolumes = raiseVolumes(),
                 boostCeilingPercent = boostCeilingPercent(),
                 runLog = runLog,
-                setChannel = setChannel,
             )
             runState = ultrasound.state
             calibrate = { ultrasound.calibrate(ordered) }
@@ -273,7 +264,7 @@ class CalibrationHost(
                 calibrate()
             } finally {
                 // Every way out, a stop included: the app's view of the clients is then the
-                // server's, mutes and tags as the run left them.
+                // server's, mutes as the run left them.
                 withContext(NonCancellable) { refreshStatus?.invoke() }
                 suppressAudioFocusLosses(false)
                 // Belt and braces: tapArm(null) already disarmed, but a death between arming and
@@ -306,21 +297,20 @@ class CalibrationHost(
         if (isRunning) forgottenDuringRun += clientId
     }
 
-    /** This device's own output changed: every speaker was measured against it. Which speakers
-     *  follow their channel tags does not depend on it and is kept. File I/O: call off the main
-     *  thread. */
+    /** This device's own output changed: every speaker was measured against it. File I/O: call
+     *  off the main thread. */
     fun forgetAllSpeakers() {
         alignment?.forgetAll()
         if (isRunning) allForgottenDuringRun = true
     }
 
     /**
-     * Start fresh: forgets what the ultrasound runs learned about every speaker, the speakers
-     * seen to follow their channel tags included, and sets the latency of every connected
-     * speaker to 0, this device's own included, so that the next run measures each of them as
-     * new. Only on the device that broadcasts ([broadcasting]): the memory lives there, and a
-     * device listening to another's broadcast would reset that device's room. Not while a run
-     * is in progress. Returns true when it was started; a refusal is published on [state].
+     * Start fresh: forgets what the ultrasound runs learned about every speaker and sets the
+     * latency of every connected speaker to 0, this device's own included, so that the next run
+     * measures each of them as new. Only on the device that broadcasts ([broadcasting]): the
+     * memory lives there, and a device listening to another's broadcast would reset that
+     * device's room. Not while a run is in progress. Returns true when it was started; a refusal
+     * is published on [state].
      */
     fun startFresh(scope: CoroutineScope, broadcasting: Boolean): Boolean {
         if (isRunning || freshJob?.isActive == true) {
@@ -337,7 +327,6 @@ class CalibrationHost(
         }
         val ids = connectedClients().map { it.id }.filterNot { it.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
         alignment?.forgetAll()
-        alignment?.forgetFollowers()
         runLog.i(TAG, "start fresh: every speaker forgotten, latency 0 for ${ids.size} speaker(s)")
         _state.value = SyncCalibrator.State.Idle
         freshJob = scope.launch {
@@ -374,7 +363,6 @@ class CalibrationHost(
             { id, latencyMs -> ctl.sendSetLatency(id, latencyMs) },
             { id, muted, percent -> ctl.sendSetVolume(id, muted, percent) },
             runLog,
-            setChannel,
         )
     }
 

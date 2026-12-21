@@ -23,7 +23,7 @@ import kotlin.math.abs
  *
  * The comparison with the lab tables runs [ProbeDetector] with the lab's arrival rule (6 dB, no
  * cluster gap), so it proves the port. The rule the app ships (10 dB, see [ProbeDetector]) is
- * read at the same places and checked on the three calibration tiers only.
+ * read at the same places and checked on the calibrator's probe only.
  */
 class ProbeLabReplayTest {
 
@@ -102,19 +102,17 @@ class ProbeLabReplayTest {
     }
 
     @Test
-    fun `the tiers are the layers the lab measured`() {
+    fun `the probe is the layer the lab measured`() {
         assumeTrue(File(replay, "events.tsv").isFile)
         val events = File(replay, "events.tsv").readLines().map(::Event)
-        for ((tier, probe) in TIER_PROBES) {
-            val e = events.first { it.round == "r2" && it.probe == probe }
-            val labLayer = readF32(File(replay, "tpl-${e.template}.f32")) // played at -6 dBFS
-            val ours = ProbeSignal.measuredLayer(tier, rate)
-            assertEquals(labLayer.size, ours.size)
-            assertEquals(e.loHz, tier.bandLoHz)
-            assertEquals(e.hiHz, tier.bandHiHz)
-            val worst = ours.indices.maxOf { abs(ours[it] * 0.5f - labLayer[it]) }
-            assertTrue("$tier differs from the lab's layer by $worst", worst < 1e-4)
-        }
+        val e = events.first { it.round == "r2" && it.probe == LAB_PROBE }
+        val labLayer = readF32(File(replay, "tpl-${e.template}.f32")) // played at -6 dBFS
+        val ours = ProbeSignal.measuredLayer(rate)
+        assertEquals(labLayer.size, ours.size)
+        assertEquals(e.loHz, ProbeSignal.BAND_LO_HZ)
+        assertEquals(e.hiHz, ProbeSignal.BAND_HI_HZ)
+        val worst = ours.indices.maxOf { abs(ours[it] * 0.5f - labLayer[it]) }
+        assertTrue("the probe differs from the lab's layer by $worst", worst < 1e-4)
     }
 
     @Test
@@ -187,18 +185,17 @@ class ProbeLabReplayTest {
     }
 
     @Test
-    fun `the shipped rule moves no tier arrival beyond the calibrator's agreement width`() {
-        // What the 10 dB rule changes on the three tiers the calibrator plays. Events it decides
+    fun `the shipped rule moves no arrival of the probe beyond the calibrator's agreement width`() {
+        // What the 10 dB rule changes on the probe the calibrator plays. Events it decides
         // differently are listed, not asserted: that is the rule's purpose (the OnePlus 3T's
         // cluster) and its cost. An arrival both accept must not move by more than the width
         // within which the calibrator counts arrivals as agreeing.
         assumeTrue(File(replay, "events.tsv").isFile)
         val events = File(replay, "events.tsv").readLines().map(::Event)
-        val tierProbes = TIER_PROBES.map { it.second }.toSet()
         var both = 0
         var worstMoveMs = 0.0
         val decidedDifferently = ArrayList<String>()
-        for (r in readEvents(events) { it.probe in tierProbes }) {
+        for (r in readEvents(events) { it.probe == LAB_PROBE }) {
             val shipped = r.shipped ?: continue
             val e = r.event
             val byLab = r.lab.marginDb >= ProbeDetector.MIN_MARGIN_DB
@@ -214,8 +211,8 @@ class ProbeLabReplayTest {
             }
         }
         val report = buildString {
-            appendLine("tier events accepted by both rules: $both; largest arrival move %.3f ms".format(worstMoveMs))
-            appendLine("tier events decided differently: ${decidedDifferently.size}")
+            appendLine("probe events accepted by both rules: $both; largest arrival move %.3f ms".format(worstMoveMs))
+            appendLine("probe events decided differently: ${decidedDifferently.size}")
             decidedDifferently.forEach { appendLine("  $it") }
         }
         println(report)
@@ -227,12 +224,8 @@ class ProbeLabReplayTest {
         /** The lab analysis' arrival: the first sample within 6 dB of the strongest. */
         const val LAB_ARRIVAL_RATIO = 0.5
 
-        /** The calibration tiers and the lab's names for their probes. */
-        val TIER_PROBES = listOf(
-            ProbeSignal.Tier.SILENT to "H5 ult 18-20 long",
-            ProbeSignal.Tier.AIR to "H1 hi 14-17",
-            ProbeSignal.Tier.TSIP to "H2 hi 12-16",
-        )
+        /** The lab's name for the calibrator's probe. */
+        const val LAB_PROBE = "H2 hi 12-16"
 
         /** The two search widths of the lab analysis, in samples at 48 kHz: 0.6 s and 40 ms. */
         const val COARSE_HALF = 28_800

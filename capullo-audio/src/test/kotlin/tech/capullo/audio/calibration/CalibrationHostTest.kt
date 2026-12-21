@@ -18,7 +18,7 @@ class CalibrationHostTest {
         override fun forgetAll() = known.clear()
     }
 
-    private val record = SpeakerRecord(0, ProbeSignal.Tier.TSIP, -6, 0.0, 0, 0.0, 0, null)
+    private val record = SpeakerRecord(0, 0.0)
 
     private fun host(memory: AlignmentMemory) = CalibrationHost(
         context = ContextWrapper(null),

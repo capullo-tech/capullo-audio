@@ -19,10 +19,7 @@ import tech.capullo.audio.calibration.UltrasoundCalibrator.Verdict
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
 import kotlin.time.Duration.Companion.minutes
 
 /**
@@ -41,8 +38,6 @@ class UltrasoundCalibratorTest {
         /** From a frame entering the stream to its arrival at the mic, at latency 0. */
         var lagMs: Double,
         val gain: Float = 0.05f,
-        /** Passes nothing above this, as the HK Neo above 16 to 17 kHz. */
-        val cutoffHz: Int? = null,
         /** Its lag moves through these, one value per [wanderBlockMs]: a client that does
          *  not hold still. */
         val wanderMs: List<Double> = listOf(0.0),
@@ -56,10 +51,6 @@ class UltrasoundCalibratorTest {
          *  one whose media volume is 0. */
         val boostedGain: Float? = null,
         val initialLatencyMs: Int = 0,
-        /** False: its player ignores a channel tag and plays both channels. */
-        val followsChannel: Boolean = true,
-        /** Its name's tag before the run, "left", "right" or "stereo". */
-        val initialChannel: String = "stereo",
         /** The media volume its phone reports, in percent. Null: it reports none. */
         val reportsVolume: Int? = null,
     ) {
@@ -67,20 +58,7 @@ class UltrasoundCalibratorTest {
         var muted = initiallyMuted
         var audible = !initiallyMuted
         val pending = ArrayDeque<Pair<Int, Boolean>>()
-        var heard: FloatArray? = null
-        var filtered = 0
         var raised = false
-
-        /** The tag the server holds, and the channel the player plays (it follows the tag
-         *  [Room.channelMs] later). */
-        var tag = initialChannel
-        var plays = initialChannel
-        val channelPending = ArrayDeque<Pair<Int, String>>()
-        val name get() = id + when (tag) {
-            "left" -> " [L]"
-            "right" -> " [R]"
-            else -> " [S]"
-        }
     }
 
     /** The room, the server's control and the microphone in one, on the test's clock. */
@@ -94,10 +72,6 @@ class UltrasoundCalibratorTest {
         /** A mute is heard within 0.3 s, an unmute after 0.3 to 1.5 s (rig, 2026-12-09). */
         private val muteMs: Int = 250,
         private val unmuteMs: Int = 900,
-        /** From a tag's write to the player that plays that channel. */
-        private val channelMs: Int = 600,
-        /** Keeps each channel apart, for speakers that play one: only where tags are set. */
-        stereo: Boolean = false,
         seconds: Int = 200,
     ) : CaptureStream,
         CalibrationControl {
@@ -113,7 +87,6 @@ class UltrasoundCalibratorTest {
 
         /** Mutes, unmutes and leases in the order they came. */
         val order = ArrayList<String>()
-        val channelCalls = ArrayList<Pair<String, String>>()
 
         /** The lease the phones hold, and when it ends on their clock; a lease that ends while
          *  the run still holds it is a lapse: the phones put their volume back mid-run. */
@@ -125,11 +98,8 @@ class UltrasoundCalibratorTest {
         val mixer = ProbeMixer(RATE, channels = 2) { pumpNanos }
         private var startMs = 0L
         private val stream = FloatArray(RATE * seconds)
-        private val left = FloatArray(if (stereo) RATE * seconds else 0)
-        private val right = FloatArray(if (stereo) RATE * seconds else 0)
         private val capture = FloatArray(RATE * seconds)
         private var rendered = 0
-        private var lastLoud = -1
         private val noise = Random(7)
         private val silence = ByteBuffer.allocateDirect(STEP * 4).order(ByteOrder.LITTLE_ENDIAN)
         private val server = ProbeMixer.Out { buffer, offset, length ->
@@ -137,18 +107,9 @@ class UltrasoundCalibratorTest {
             for (i in 0 until length / 4) {
                 val l = view.getShort(offset + i * 4)
                 val r = view.getShort(offset + i * 4 + 2)
-                if (l.toInt() != 0 || r.toInt() != 0) lastLoud = rendered + i
-                if (left.isNotEmpty()) {
-                    left[rendered + i] = l / 32768f
-                    right[rendered + i] = r / 32768f
-                }
                 stream[rendered + i] = (l + r) / 65536f
             }
             length
-        }
-
-        init {
-            for (speaker in speakers) if (speaker.cutoffHz != null) speaker.heard = FloatArray(stream.size)
         }
 
         /** A capture from now on. Opened again, it is a new run in the same room. */
@@ -158,14 +119,9 @@ class UltrasoundCalibratorTest {
             startMs = scheduler.currentTime
             firstSampleNanos = startMs * 1_000_000
             rendered = 0
-            lastLoud = -1
             for (speaker in speakers) {
-                speaker.filtered = 0
-                speaker.heard?.fill(0f)
                 speaker.pending.clear()
                 speaker.audible = !speaker.muted
-                speaker.channelPending.clear()
-                speaker.plays = if (speaker.followsChannel) speaker.tag else "stereo"
             }
             return this
         }
@@ -188,15 +144,11 @@ class UltrasoundCalibratorTest {
                 val n = minOf(STEP, now - rendered)
                 pumpNanos = firstSampleNanos + rendered * 1_000_000_000L / RATE
                 mixer.write(silence, 0, n * 4, server)
-                for (speaker in speakers) filter(speaker, rendered + n)
                 val ms = (rendered * 1000L / RATE).toInt()
                 val jump = jumps.filterKeys { it <= ms }.values.sum()
                 for (speaker in speakers) {
                     while (speaker.pending.isNotEmpty() && speaker.pending.first().first <= rendered) {
                         speaker.audible = speaker.pending.removeFirst().second
-                    }
-                    while (speaker.channelPending.isNotEmpty() && speaker.channelPending.first().first <= rendered) {
-                        speaker.plays = speaker.channelPending.removeFirst().second
                     }
                 }
                 val lags = speakers.map {
@@ -209,34 +161,11 @@ class UltrasoundCalibratorTest {
                     speakers.forEachIndexed { s, speaker ->
                         val from = i - lags[s]
                         val gain = if (speaker.raised) speaker.boostedGain!! else speaker.gain
-                        val source = speaker.heard ?: when (speaker.plays) {
-                            "left" -> left
-                            "right" -> right
-                            else -> stream
-                        }
-                        if (speaker.audible && from >= 0) value += gain * source[from]
+                        if (speaker.audible && from >= 0) value += gain * stream[from]
                     }
                     capture[i] = value
                 }
                 rendered += n
-            }
-        }
-
-        /** The stream as [speaker] plays it: low-passed at its cutoff, without a delay of its
-         *  own. Worked out only where the stream is not silent. */
-        private fun filter(speaker: Speaker, streamEnd: Int) {
-            val heard = speaker.heard ?: return
-            val taps = lowPass(speaker.cutoffHz!!)
-            val half = taps.size / 2
-            while (speaker.filtered < streamEnd - half) {
-                val at = speaker.filtered++
-                if (at - half > lastLoud) continue
-                var sum = 0.0
-                for (k in taps.indices) {
-                    val from = at + half - k
-                    if (from >= 0) sum += taps[k] * stream[from]
-                }
-                heard[at] = sum.toFloat()
             }
         }
 
@@ -276,16 +205,6 @@ class UltrasoundCalibratorTest {
 
         override suspend fun sendGetStatus() {}
 
-        /** The app's channel control: the tag at once, the player [channelMs] later. */
-        suspend fun setChannel(clientId: String, channel: String) {
-            advance()
-            channelCalls += clientId to channel
-            order += "$clientId $channel"
-            val speaker = speaker(clientId)
-            speaker.tag = channel
-            if (speaker.followsChannel) speaker.channelPending += (rendered + channelMs * RATE / 1000) to channel
-        }
-
         /** The boost lease as the phones take it: an empty map ends it everywhere. */
         fun boost(targets: Map<String, Int>, leaseMs: Long) {
             advance()
@@ -317,7 +236,6 @@ class UltrasoundCalibratorTest {
 
     private class Memory : AlignmentMemory {
         val known = HashMap<String, SpeakerRecord>()
-        val following = HashSet<String>()
         override fun record(clientId: String) = known[clientId]
         override fun remember(clientId: String, record: SpeakerRecord) {
             known[clientId] = record
@@ -326,11 +244,6 @@ class UltrasoundCalibratorTest {
             known -= clientId
         }
         override fun forgetAll() = known.clear()
-        override fun forgetFollowers() = following.clear()
-        override fun followsTags(clientId: String) = clientId in following
-        override fun noteFollowsTags(clientId: String) {
-            following += clientId
-        }
     }
 
     private class Scene(
@@ -341,11 +254,8 @@ class UltrasoundCalibratorTest {
         muteMs: Int = 250,
         unmuteMs: Int = 900,
         raiseVolumes: Boolean = true,
-        /** The app's channel control is given: two speakers may share a turn. */
-        pairs: Boolean = false,
-        channelMs: Int = 600,
     ) {
-        val room = Room(scope.testScheduler, speakers.toList(), jumps, micDiesAtMs, muteMs, unmuteMs, channelMs, stereo = pairs)
+        val room = Room(scope.testScheduler, speakers.toList(), jumps, micDiesAtMs, muteMs, unmuteMs)
         val journal = Journal()
         val memory = Memory()
         val log = ArrayList<String>()
@@ -358,15 +268,13 @@ class UltrasoundCalibratorTest {
             memory = memory,
             publishOsBoost = { targets, leaseMs -> room.boost(targets, leaseMs) },
             raiseVolumes = raiseVolumes,
-            setChannel = if (pairs) room::setChannel else null,
-            clock = { scope.testScheduler.currentTime },
             runLog = { log += it },
             seed = 42,
         )
         val clients = speakers.map {
             CalClient(
                 it.id,
-                if (it.initialChannel == "stereo") it.id else it.name,
+                it.id,
                 latencyMs = it.initialLatencyMs,
                 volumePercent = 100,
                 muted = it.initiallyMuted,
@@ -388,7 +296,6 @@ class UltrasoundCalibratorTest {
                 assertEquals("${speaker.id} muted", speaker.initiallyMuted, speaker.muted)
                 assertFalse("${speaker.id} volume still raised", speaker.raised)
                 if (speaker.id !in corrected) assertEquals("${speaker.id} latency", speaker.initialLatencyMs, speaker.latencyMs)
-                assertEquals("${speaker.id} channel tag", speaker.initialChannel, speaker.tag)
             }
         }
     }
@@ -398,9 +305,6 @@ class UltrasoundCalibratorTest {
     }
 
     private val box = Speaker("box", lagMs = 1200.0)
-
-    /** A record as a run leaves it, made at time 0 with no drift known yet. */
-    private fun record(latencyMs: Int, tier: ProbeSignal.Tier, levelDbfs: Int, offsetMs: Double) = SpeakerRecord(latencyMs, tier, levelDbfs, offsetMs, 0, offsetMs, 0, null)
 
     @Test
     fun `a target in place is left, a late one gets its latency, and one speaker plays at a time`() = scene(box, Speaker("near", lagMs = 1205.0), Speaker("late", lagMs = 1260.0)) {
@@ -426,22 +330,17 @@ class UltrasoundCalibratorTest {
             if (index >= 2 && index < room.volumeCalls.size - 2) most = maxOf(most, on.size)
         }
         assertEquals("speakers unmuted at once during the turns", 1, most)
-        // All new: first contact on the last tier at its loudest, and every speaker is
-        // remembered with it, where it arrived and the latency it keeps.
-        val listening = log.filter { "listening for" in it }
-        assertTrue(listening.toString(), listening.all { it.endsWith("TSIP at -6 dBFS") })
+        // All new: every speaker is remembered where it arrived and with the latency it keeps.
         assertEquals(setOf("box", "near", "late"), memory.known.keys)
-        assertEquals(setOf(ProbeSignal.Tier.TSIP), memory.known.values.map { it.tier }.toSet())
         assertEquals(0, memory.known.getValue("near").latencyMs)
         assertEquals(5.0, memory.known.getValue("near").offsetMs, 1.0)
         assertEquals(late.latencyMs, memory.known.getValue("late").latencyMs)
     }
 
     @Test
-    fun `the slowest mutes of the rig neither lend a speaker the last one's probes nor step its ladder`() = runTest(timeout = 5.minutes) {
+    fun `the slowest mutes of the rig neither lend a speaker the last one's probes nor end its turn early`() = runTest(timeout = 5.minutes) {
         // b and c are 30 ms apart: what b still plays after its mute lies where c is looked for.
-        // The short probes of the first contact follow each other fast enough for two to fall
-        // into one unmute.
+        // The short probes follow each other fast enough for two to fall into one unmute.
         val scene = Scene(
             this,
             box,
@@ -455,59 +354,58 @@ class UltrasoundCalibratorTest {
 
         val written = listOf("a", "b", "c").map { (scene.verdict(it) as Verdict.Corrected).latencyMs }
         assertEquals(listOf(60, -60, -30), written)
-        assertFalse(scene.log.any { "not found, trying" in it })
+        assertFalse(scene.log.any { "its probes went missing" in it })
     }
 
     @Test
-    fun `a known speaker is checked with two probes at its tier and left as it is`() = scene(box, Speaker("neo", lagMs = 1203.0, cutoffHz = 17_300)) {
-        memory.known["box"] = record(0, ProbeSignal.Tier.TSIP, -6, 0.0)
-        memory.known["neo"] = record(0, ProbeSignal.Tier.AIR, -12, 1.0)
+    fun `a known speaker is checked with two probes and left as it is`() = scene(box, Speaker("neo", lagMs = 1203.0)) {
+        memory.known["box"] = SpeakerRecord(0, 0.0)
+        memory.known["neo"] = SpeakerRecord(0, 1.0)
         assertEquals(Outcome.CALIBRATED, run())
 
         val neo = verdict("neo") as Verdict.Aligned
-        assertTrue(neo.toString(), neo.checked && !neo.held)
+        assertTrue(neo.toString(), neo.checked)
         assertEquals(3.0, neo.offsetMs, 1.0)
-        // One turn, on its tier, and no second look.
+        // One turn, and no second look.
         assertEquals(log.toString(), 1, log.count { "neo: listening" in it })
-        assertEquals(1, log.count { "neo: listening for AIR at -12 dBFS" in it })
         assertTrue(room.latencyCalls.isEmpty())
         assertTrue((calibrator.state.value as SyncCalibrator.State.Done).summary.startsWith("neo: checked, aligned ("))
         assertEquals(3.0, memory.known.getValue("neo").offsetMs, 1.0)
     }
 
     @Test
-    fun `a known speaker not heard where its record puts it gets a full turn down the ladder from its tier`() = scene(box, Speaker("neo", lagMs = 1230.0, cutoffHz = 17_300)) {
-        memory.known["box"] = record(0, ProbeSignal.Tier.TSIP, -6, 0.0)
-        memory.known["neo"] = record(0, ProbeSignal.Tier.SILENT, -12, 0.0)
+    fun `a known speaker not heard where its record puts it gets a full turn`() = scene(box, Speaker("neo", lagMs = 1230.0)) {
+        memory.known["box"] = SpeakerRecord(0, 0.0)
+        memory.known["neo"] = SpeakerRecord(0, -100.0)
         assertEquals(Outcome.CALIBRATED, run())
 
         assertEquals(30.0, (verdict("neo") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertTrue(log.any { it.endsWith("neo: not where its record puts it, so a full turn") })
-        // The ladder went through the louder level of its tier before it changed tier.
-        assertTrue(log.any { it.endsWith("neo: not found, trying SILENT at -6 dBFS") })
-        assertEquals(ProbeSignal.Tier.AIR, memory.known.getValue("neo").tier)
+        assertEquals(room.speaker("neo").latencyMs, memory.known.getValue("neo").latencyMs)
         assertRoomAsBefore("neo")
     }
 
     @Test
-    fun `a known speaker is left alone up to 18 ms, and one whose latency was changed since is new`() = scene(
+    fun `a known speaker is left alone within 12 ms and corrected beyond, and one whose latency was changed since is new`() = scene(
         box,
-        Speaker("edge", lagMs = 1215.0),
-        Speaker("far", lagMs = 1220.0),
+        Speaker("edge", lagMs = 1210.0),
+        Speaker("far", lagMs = 1215.0),
         Speaker("hand", lagMs = 1215.0),
     ) {
-        memory.known["box"] = record(0, ProbeSignal.Tier.TSIP, -6, 0.0)
-        memory.known["edge"] = record(0, ProbeSignal.Tier.TSIP, -6, 13.0)
-        memory.known["far"] = record(0, ProbeSignal.Tier.TSIP, -6, 13.0)
-        memory.known["hand"] = record(5, ProbeSignal.Tier.TSIP, -6, 0.0) // aligned at 5 ms, and somebody has set 0 since
+        memory.known["box"] = SpeakerRecord(0, 0.0)
+        memory.known["edge"] = SpeakerRecord(0, 13.0)
+        memory.known["far"] = SpeakerRecord(0, 13.0)
+        memory.known["hand"] = SpeakerRecord(5, 0.0) // aligned at 5 ms, and somebody has set 0 since
         assertEquals(Outcome.CALIBRATED, run())
 
         val edge = verdict("edge") as Verdict.Aligned
-        assertTrue(edge.toString(), edge.held && edge.checked)
-        assertEquals(15.0, edge.offsetMs, 1.0)
-        assertEquals(20.0, (verdict("far") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
+        assertTrue(edge.toString(), edge.checked)
+        assertEquals(10.0, edge.offsetMs, 1.0)
+        assertEquals(15.0, (verdict("far") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertEquals(15.0, (verdict("hand") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
-        // Only the new speaker gets a second look; the known one beyond 18 ms is written and verified.
+        val summary = (calibrator.state.value as SyncCalibrator.State.Done).summary
+        assertTrue(summary, "edge: checked, aligned (" in summary && "), left alone" in summary)
+        // Only the new speaker gets a second look; the known one beyond 12 ms is written and verified.
         assertTrue(log.any { "hand: " in it && "second look" in it })
         assertFalse(log.any { "far: " in it && "second look" in it })
         assertEquals(setOf("far", "hand"), room.latencyCalls.map { it.first }.toSet())
@@ -520,7 +418,7 @@ class UltrasoundCalibratorTest {
 
     @Test
     fun `without the reference's record every speaker is new`() = scene(box, Speaker("near", lagMs = 1205.0)) {
-        memory.known["near"] = record(0, ProbeSignal.Tier.TSIP, -6, 5.0)
+        memory.known["near"] = SpeakerRecord(0, 5.0)
         assertEquals(Outcome.CALIBRATED, run())
 
         assertFalse((verdict("near") as Verdict.Aligned).checked)
@@ -550,27 +448,6 @@ class UltrasoundCalibratorTest {
             memory.known.mapValues { it.value.latencyMs },
         )
         assertRoomAsBefore("near", "late")
-    }
-
-    @Test
-    fun `a known speaker whose arrival moves from run to run is reported drifting`() = runTest(timeout = 10.minutes) {
-        val near = Speaker("near", lagMs = 1205.0)
-        val scene = Scene(this, box, near)
-        assertEquals(Outcome.CALIBRATED, scene.run())
-        assertTrue(scene.calibrator.drifts.isEmpty())
-
-        near.lagMs += 6.0
-        delay(180_000)
-        assertEquals(Outcome.CALIBRATED, scene.run())
-
-        val verdict = scene.verdict("near") as Verdict.Aligned
-        assertTrue(verdict.toString(), verdict.checked)
-        // 6 ms later, measured about three and a half minutes apart.
-        val drift = scene.calibrator.drifts.getValue("near")
-        assertTrue(drift.toString(), drift in 1.0..2.5)
-        val summary = (scene.calibrator.state.value as SyncCalibrator.State.Done).summary
-        assertTrue(summary, "near: checked, aligned (" in summary && ", drifting, about " in summary && "later and later" in summary)
-        assertTrue(scene.room.latencyCalls.isEmpty())
     }
 
     @Test
@@ -615,20 +492,24 @@ class UltrasoundCalibratorTest {
     }
 
     @Test
-    fun `a speaker the first contact does not hear is not found after one step, and the others are still done`() = scene(box, Speaker("mute", lagMs = 1250.0, gain = 0f), Speaker("late", lagMs = 1250.0)) {
+    fun `a speaker that is not heard is not found once its probes go missing, and the others are still done`() = scene(box, Speaker("mute", lagMs = 1250.0, gain = 0f), Speaker("late", lagMs = 1250.0)) {
         assertEquals(Outcome.PARTLY, run())
 
         assertEquals(Verdict.NotFound, verdict("mute"))
         assertTrue(verdict("late") is Verdict.Corrected)
         assertTrue(room.latencyCalls.none { it.first == "mute" })
-        val steps = log.filter { "mute: " in it && ("listening" in it || "trying" in it || "asking" in it) }
-        assertEquals(steps.toString(), listOf("mute: listening for TSIP at -6 dBFS"), steps.map { it.substring(it.indexOf("mute: ")) })
+        val steps = log.filter { "mute: " in it }.map { it.substring(it.indexOf("mute: ")) }
+        assertEquals(
+            steps.toString(),
+            listOf("mute: listening for the probe at -6 dBFS", "mute: its probes went missing, so the turn ends"),
+            steps.filter { "listening" in it || "missing" in it },
+        )
         assertNull(memory.known["mute"])
         assertRoomAsBefore("late")
     }
 
     @Test
-    fun `a reference the first contact does not hear ends the run with nothing written`() = scene(Speaker("box", lagMs = 1200.0, gain = 0f), Speaker("late", lagMs = 1260.0)) { scope ->
+    fun `a reference that is not heard ends the run with nothing written`() = scene(Speaker("box", lagMs = 1200.0, gain = 0f), Speaker("late", lagMs = 1260.0)) { scope ->
         assertEquals(Outcome.FAILED, run())
 
         val reason = (calibrator.state.value as SyncCalibrator.State.Failed).reason
@@ -741,8 +622,7 @@ class UltrasoundCalibratorTest {
         Speaker("zero", lagMs = 1400.0, initialLatencyMs = 40, reportsVolume = 0),
         Speaker("late", lagMs = 1260.0),
     ) {
-        val tier = ProbeSignal.Tier.entries.last()
-        val kept = record(40, tier, tier.maxLevelDbfs, 3.0)
+        val kept = SpeakerRecord(40, 3.0)
         memory.known["zero"] = kept
 
         assertEquals(Outcome.PARTLY, run())
@@ -917,174 +797,6 @@ class UltrasoundCalibratorTest {
         assertRoomAsBefore()
     }
 
-    /** A scene with the app's channel control, where [following] were seen to follow their
-     *  tags by an earlier run. */
-    private fun pairScene(vararg speakers: Speaker, following: Set<String> = emptySet(), test: suspend Scene.(TestScope) -> Unit) = runTest(timeout = 5.minutes) {
-        Scene(this, *speakers, pairs = true).apply { memory.following += following }.test(this)
-    }
-
-    /** Every set of speakers unmuted at the start of a turn (after an unmute), up to the
-     *  lease's end: the run's own unmute of everybody follows it. */
-    private fun Scene.together(): Set<Set<String>> {
-        val on = room.speakers.filterNot { it.initiallyMuted }.map { it.id }.toMutableSet()
-        val sets = HashSet<Set<String>>()
-        for (entry in room.order.takeWhile { it != "lease end" }) {
-            val (id, what) = entry.split(" ").let { it[0] to it.getOrElse(1) { "" } }
-            when (what) {
-                "mute" -> on -= id
-                "unmute" -> {
-                    on += id
-                    sets += on.toSet()
-                }
-            }
-        }
-        return sets
-    }
-
-    @Test
-    fun `two new targets that follow their tags share their turns, each on its half, and get their tags back`() = pairScene(
-        box,
-        Speaker("near", lagMs = 1205.0),
-        Speaker("late", lagMs = 1260.0),
-        following = setOf("near", "late"),
-    ) {
-        assertEquals(Outcome.CALIBRATED, run())
-
-        assertEquals(5.0, (verdict("near") as Verdict.Aligned).offsetMs, 1.0)
-        val late = verdict("late") as Verdict.Corrected
-        assertEquals(60.0, late.latencyMs.toDouble(), 1.0)
-        assertEquals(0.0, late.residualMs, 1.5)
-        assertRoomAsBefore("late")
-        // Left and right for the run, journaled first, put back after the last unmute.
-        assertEquals(listOf("near" to "left", "late" to "right", "near" to "stereo", "late" to "stereo"), room.channelCalls)
-        assertTrue(room.order.indexOf("near stereo") > room.order.indexOfLast { it.endsWith(" unmute") })
-        assertEquals("stereo", journal.last!!.getValue("near").channel)
-        assertNull(journal.last!!.getValue("box").channel)
-        // The pair plays together, never with the reference; one speaker or the pair at a time.
-        val sets = together()
-        assertTrue(sets.toString(), setOf("near", "late") in sets)
-        assertTrue(sets.toString(), sets.all { it.size == 1 || it == setOf("near", "late") })
-        assertTrue(log.any { "near (lower half) and late (upper half): listening for the halves of TSIP" in it })
-        assertTrue(log.any { it.contains("near: ") && "in its pair (lower half), level " in it })
-        assertTrue(log.any { it.contains("late: ") && "in its pair (upper half), level " in it })
-    }
-
-    @Test
-    fun `a pair measures each speaker where its turn alone does`() = runTest(timeout = 10.minutes) {
-        fun room() = arrayOf(Speaker("box", lagMs = 1200.0), Speaker("near", lagMs = 1207.5), Speaker("late", lagMs = 1243.0))
-        val alone = Scene(this, *room())
-        alone.run()
-        val paired = Scene(this, *room(), pairs = true).apply { memory.following += setOf("near", "late") }
-        paired.run()
-
-        assertTrue(paired.log.any { "(lower half) and late (upper half)" in it })
-        assertEquals(
-            (alone.verdict("near") as Verdict.Aligned).offsetMs,
-            (paired.verdict("near") as Verdict.Aligned).offsetMs,
-            0.5,
-        )
-        assertEquals(
-            (alone.verdict("late") as Verdict.Corrected).latencyMs.toDouble(),
-            (paired.verdict("late") as Verdict.Corrected).latencyMs.toDouble(),
-            1.0,
-        )
-    }
-
-    @Test
-    fun `a new speaker's second look shows whether it follows its tag, and only one that does is paired later`() = pairScene(
-        box,
-        Speaker("near", lagMs = 1205.0),
-        Speaker("deaf", lagMs = 1180.0, gain = 0.2f, followsChannel = false),
-        Speaker("late", lagMs = 1260.0),
-    ) {
-        assertEquals(Outcome.CALIBRATED, run())
-
-        // Alone all through; each tagged to the left and tried in its second look.
-        assertTrue(log.none { "(upper half)" in it })
-        assertEquals(setOf("near", "late"), memory.following)
-        assertTrue(log.filter { "deaf" in it && "both" in it }.toString(), log.any { "deaf plays both channels" in it })
-        assertEquals(5.0, (verdict("near") as Verdict.Aligned).offsetMs, 1.0)
-        assertEquals(-20.0, (verdict("deaf") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
-        assertEquals(60.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
-        assertRoomAsBefore("deaf", "late")
-
-        // The next run pairs the two that follow their tags; the one that does not stays alone.
-        room.order.clear()
-        assertEquals(Outcome.CALIBRATED, calibrator.calibrate(clients.map { it.copy(latencyMs = room.speaker(it.id).latencyMs) }))
-        assertTrue(log.any { "near (lower half) and late (upper half): listening" in it })
-        assertTrue(together().toString(), together().none { "deaf" in it && it.size > 1 })
-        assertRoomAsBefore("deaf", "late")
-    }
-
-    @Test
-    fun `a side not settled in its pair gets the turn it would have had alone`() = pairScene(
-        box,
-        Speaker("mute", lagMs = 1250.0, gain = 0f),
-        Speaker("late", lagMs = 1250.0),
-        following = setOf("mute", "late"),
-    ) {
-        assertEquals(Outcome.PARTLY, run())
-
-        assertTrue(log.any { it.endsWith("mute: not settled in its pair, so a turn alone") })
-        assertEquals(Verdict.NotFound, verdict("mute"))
-        assertEquals(50.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
-        assertRoomAsBefore("late")
-    }
-
-    @Test
-    fun `a browser pairs as a phone does, a speaker on another tier and an odd one out keep their turns alone`() = pairScene(
-        box,
-        Speaker("qcweb-a", lagMs = 1205.0),
-        Speaker("qcweb-b", lagMs = 1215.0),
-        Speaker("neo", lagMs = 1203.0, cutoffHz = 17_300),
-        Speaker("near", lagMs = 1208.0),
-        following = setOf("qcweb-a", "qcweb-b", "neo", "near"),
-    ) {
-        memory.known["box"] = record(0, ProbeSignal.Tier.TSIP, -6, 0.0)
-        memory.known["neo"] = record(0, ProbeSignal.Tier.AIR, -12, 3.0)
-        assertEquals(Outcome.CALIBRATED, run())
-
-        assertTrue(log.any { "qcweb-a (lower half) and qcweb-b (upper half): listening" in it })
-        assertEquals(setOf("qcweb-a", "qcweb-b"), room.channelCalls.map { it.first }.toSet())
-        val sets = together()
-        assertTrue(sets.toString(), sets.none { it.size > 1 && ("neo" in it || "near" in it) })
-        assertEquals(listOf("stereo", "stereo"), room.channelCalls.takeLast(2).map { it.second })
-    }
-
-    @Test
-    fun `known speakers that follow their tags are checked together`() = pairScene(
-        box,
-        Speaker("near", lagMs = 1205.0),
-        Speaker("late", lagMs = 1260.0),
-        following = setOf("near", "late"),
-    ) {
-        assertEquals(Outcome.CALIBRATED, run())
-        // As the server now has them: late got its latency in the first run.
-        assertEquals(Outcome.CALIBRATED, calibrator.calibrate(clients.map { it.copy(latencyMs = room.speaker(it.id).latencyMs) }))
-
-        assertTrue((verdict("near") as Verdict.Aligned).checked)
-        assertTrue((verdict("late") as Verdict.Aligned).checked)
-        assertTrue(log.count { "near (lower half) and late (upper half): listening" in it } >= 3)
-        assertRoomAsBefore("late")
-    }
-
-    @Test
-    fun `a run stopped in a shared turn puts the tags back with everything else`() = pairScene(
-        box,
-        Speaker("near", lagMs = 1205.0),
-        Speaker("late", lagMs = 1260.0),
-        following = setOf("near", "late"),
-    ) { scope ->
-        val job = scope.launch { run() }
-        scope.advanceTimeBy(9_000)
-        assertTrue("the run must be in the pair's turn", room.speaker("box").muted && !room.speaker("near").muted)
-        job.cancelAndJoin()
-
-        assertTrue((calibrator.state.value as SyncCalibrator.State.Failed).reason.startsWith("stopped"))
-        assertEquals(listOf("near" to "stereo", "late" to "stereo"), room.channelCalls.takeLast(2))
-        assertRoomAsBefore()
-    }
-
     /** The first probe that enters the stream in the two seconds after the run, or null. */
     private fun TestScope.mixerPlaysAfter(room: Room): ProbeMixer.Probe? {
         while (room.mixer.poll() != null) Unit
@@ -1108,18 +820,5 @@ class UltrasoundCalibratorTest {
 
         /** A triangle of ±8 ms in 20 steps: with 650 ms a step, one cycle in 13 s. */
         val GUER_SWING = (0 until 20).map { -8.0 + 1.6 * if (it <= 10) it else 20 - it }
-
-        private val filters = HashMap<Int, DoubleArray>()
-
-        /** A Blackman-windowed sinc: 74 dB down 0.7 kHz above [cutoffHz]. */
-        fun lowPass(cutoffHz: Int): DoubleArray = filters.getOrPut(cutoffHz) {
-            val n = 383
-            val fc = cutoffHz.toDouble() / RATE
-            DoubleArray(n) { k ->
-                val x = k - n / 2
-                val sinc = if (x == 0) 2 * fc else sin(2 * PI * fc * x) / (PI * x)
-                sinc * (0.42 - 0.5 * cos(2 * PI * k / (n - 1)) + 0.08 * cos(4 * PI * k / (n - 1)))
-            }
-        }
     }
 }

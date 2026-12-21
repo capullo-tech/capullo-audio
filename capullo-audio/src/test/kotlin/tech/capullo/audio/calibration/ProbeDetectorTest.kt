@@ -17,8 +17,7 @@ class ProbeDetectorTest {
 
     private val rate = MicCapture.SAMPLE_RATE
     private val detector = ProbeDetector(rate)
-    private val air = detector.template(ProbeSignal.Tier.AIR)
-    private val silent = detector.template(ProbeSignal.Tier.SILENT)
+    private val tsip = detector.template
 
     private fun ms(ms: Double) = (ms * rate / 1000).toInt()
 
@@ -50,15 +49,15 @@ class ProbeDetectorTest {
 
     private fun assertArrivalAt(expected: Int, d: ProbeDetector.Detection) {
         // "First within 10 dB of the strongest" is on the main lobe's rise: at most half a
-        // main lobe (1 / bandwidth, 0.33 ms for the 3 kHz of AIR) before the true start.
-        assertTrue("arrival ${d.arrival}, expected $expected", expected - d.arrival in 0..ms(0.33))
+        // main lobe (1 / bandwidth, 0.25 ms for the 4 kHz of the sweep) before the true start.
+        assertTrue("arrival ${d.arrival}, expected $expected", expected - d.arrival in 0..ms(0.25))
     }
 
     @Test
     fun `a probe in room noise is found where it starts, with its gain`() {
         for (at in intArrayOf(ms(400.0), ms(733.3), ms(1210.7))) {
-            val capture = room(2.0, rms = 0.01).play(air, at, gain = 0.02)
-            val d = detector.detect(capture, air, at - ms(300.0), at + ms(300.0))!!
+            val capture = room(2.0, rms = 0.01).play(tsip, at, gain = 0.02)
+            val d = detector.detect(capture, tsip, at - ms(300.0), at + ms(300.0))!!
             assertTrue("margin ${d.marginDb}", d.accepted)
             assertArrivalAt(at, d)
             assertEquals(at.toDouble(), d.peak.toDouble(), 1.0)
@@ -69,14 +68,14 @@ class ProbeDetectorTest {
     @Test
     fun `noise alone is not accepted`() {
         for (seed in 1L..20L) {
-            val d = detector.detect(room(2.0, rms = 0.01, seed), air, ms(400.0), ms(1000.0))!!
+            val d = detector.detect(room(2.0, rms = 0.01, seed), tsip, ms(400.0), ms(1000.0))!!
             assertFalse("seed $seed: margin ${d.marginDb}", d.accepted)
         }
     }
 
     @Test
     fun `digital silence gives no detection`() {
-        assertNull(detector.detect(FloatArray(rate), air, ms(300.0), ms(600.0)))
+        assertNull(detector.detect(FloatArray(rate), tsip, ms(300.0), ms(600.0)))
     }
 
     @Test
@@ -84,9 +83,9 @@ class ProbeDetectorTest {
         // The HK Neo's case: its strongest 17-20 kHz arrival was a reflection 15.4 ms late.
         val at = ms(600.0)
         val capture = room(2.0, rms = 0.001)
-            .play(air, at, gain = 0.06)
-            .play(air, at + ms(15.4), gain = 0.1)
-        val d = detector.detect(capture, air, at - ms(40.0), at + ms(40.0))!!
+            .play(tsip, at, gain = 0.06)
+            .play(tsip, at + ms(15.4), gain = 0.1)
+        val d = detector.detect(capture, tsip, at - ms(40.0), at + ms(40.0))!!
         assertTrue("margin ${d.marginDb}", d.accepted)
         assertArrivalAt(at, d)
         assertEquals((at + ms(15.4)).toDouble(), d.peak.toDouble(), 1.0)
@@ -100,9 +99,9 @@ class ProbeDetectorTest {
         val at = ms(600.0)
         fun detect(ghostDb: Double): ProbeDetector.Detection {
             val capture = room(2.0, rms = 0.001)
-                .play(air, at, gain = 0.1)
-                .play(air, at - ms(54.0), gain = 0.1 * Math.pow(10.0, ghostDb / 20))
-            return detector.detect(capture, air, at - ms(60.0), at + ms(60.0))!!
+                .play(tsip, at, gain = 0.1)
+                .play(tsip, at - ms(54.0), gain = 0.1 * Math.pow(10.0, ghostDb / 20))
+            return detector.detect(capture, tsip, at - ms(60.0), at + ms(60.0))!!
         }
         val loud = detect(-8.0)
         assertArrivalAt(at, loud)
@@ -118,7 +117,6 @@ class ProbeDetectorTest {
         // The OnePlus 3T's 12-16 kHz probe at the razr, 2026-12-10: answers at -29.1 ms (-8 dB),
         // -26.6 ms (-5.3 to -6.2 dB) and -19.8 ms (-1.8 to -4.1 dB) before the strongest. Under
         // the old 6 dB rule the arrival flipped with the second answer, and the margin with it.
-        val tsip = detector.template(ProbeSignal.Tier.TSIP)
         val strongest = ms(700.0)
         val first = strongest - ms(29.1)
         for ((secondDb, thirdDb) in listOf(-5.3 to -1.8, -6.2 to -4.1)) {
@@ -137,25 +135,27 @@ class ProbeDetectorTest {
     }
 
     @Test
-    fun `a speaker that does not pass the band fails that tier and passes the next`() {
-        val silentAt = ms(400.0)
-        val airAt = ms(1300.0)
-        val played = FloatArray(2 * rate).play(silent, silentAt, gain = 0.25).play(air, airAt, gain = 0.25)
-        val heard = played.throughSpeaker(cutoffHz = 16_500)
-        val capture = room(2.0, rms = 0.01).also { for (i in it.indices) it[i] += heard[i] }
+    fun `a speaker that does not pass the band is not accepted`() {
+        val at = ms(600.0)
+        val played = FloatArray(2 * rate).play(tsip, at, gain = 0.25)
+        fun heardThrough(cutoffHz: Int): ProbeDetector.Detection {
+            val heard = played.throughSpeaker(cutoffHz)
+            val capture = room(2.0, rms = 0.01).also { for (i in it.indices) it[i] += heard[i] }
+            return detector.detect(capture, tsip, at - ms(40.0), at + ms(40.0))!!
+        }
 
-        val high = detector.detect(capture, silent, silentAt - ms(40.0), silentAt + ms(40.0))!!
-        assertFalse("margin ${high.marginDb}", high.accepted)
-        val low = detector.detect(capture, air, airAt - ms(40.0), airAt + ms(40.0))!!
-        assertTrue("margin ${low.marginDb}", low.accepted)
-        assertArrivalAt(airAt, low)
+        val cut = heardThrough(cutoffHz = 11_000)
+        assertFalse("margin ${cut.marginDb}", cut.accepted)
+        val passed = heardThrough(cutoffHz = 20_000)
+        assertTrue("margin ${passed.marginDb}", passed.accepted)
+        assertArrivalAt(at, passed)
     }
 
     @Test
     fun `an arrival too close to the start of the capture is not accepted`() {
         val at = ms(100.0) // less than PRE_ARRIVAL_MS of capture before it
-        val capture = room(1.0, rms = 0.001).play(air, at, gain = 0.1)
-        val d = detector.detect(capture, air, 0, at + ms(40.0))!!
+        val capture = room(1.0, rms = 0.001).play(tsip, at, gain = 0.1)
+        val d = detector.detect(capture, tsip, 0, at + ms(40.0))!!
         assertArrivalAt(at, d)
         assertFalse(d.accepted)
     }

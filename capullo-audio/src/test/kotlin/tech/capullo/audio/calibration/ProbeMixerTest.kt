@@ -55,8 +55,8 @@ class ProbeMixerTest {
         }
     }
 
-    private fun expected(tier: ProbeSignal.Tier, levelDbfs: Int, half: ProbeSignal.Half? = null): ShortArray {
-        val sweep = ProbeSignal.render(tier, rate, levelDbfs, half)
+    private fun expected(): ShortArray {
+        val sweep = ProbeSignal.render(rate)
         return ShortArray(sweep.size) { (sweep[it] * Short.MAX_VALUE).roundToInt().toShort() }
     }
 
@@ -79,23 +79,21 @@ class ProbeMixerTest {
         val sink = Sink()
         pump(sink, frames = 1000) // the stream is older than the run
         mixer.start(seed = 1)
-        mixer.play(ProbeSignal.Tier.AIR, -12)
+        mixer.play()
         val armedAt = clock
         pump(sink, frames = rate)
         val probe = polled().first()
-        val sweep = expected(ProbeSignal.Tier.AIR, -12)
+        val sweep = expected()
 
         assertEquals(1000L, probe.startFrame)
         assertEquals(armedAt, probe.writtenNanos)
-        assertEquals(ProbeSignal.Tier.AIR, probe.tier)
-        assertEquals(-12, probe.levelDbfs)
         for (frame in 0 until probe.startFrame) assertEquals(0, sink.left(frame).toInt())
         val left = ShortArray(sweep.size) { sink.left(probe.startFrame + it) }
         val right = ShortArray(sweep.size) { sink.right(probe.startFrame + it) }
         assertArrayEquals(sweep, left)
         assertArrayEquals(sweep, right)
-        // 12 dB under full scale, and silence after it until the next.
-        assertEquals(8192.0, left.max().toDouble(), 100.0)
+        // 6 dB under full scale, and silence after it until the next.
+        assertEquals(16_422.0, left.max().toDouble(), 100.0)
         assertEquals(0, sink.left(probe.startFrame + sweep.size + 10).toInt())
     }
 
@@ -103,10 +101,10 @@ class ProbeMixerTest {
     fun `a probe is added to the music and clips instead of wrapping`() {
         val sink = Sink()
         mixer.start(seed = 1)
-        mixer.play(ProbeSignal.Tier.TSIP, -6)
+        mixer.play()
         pump(sink, frames = rate / 2, music = 30_000)
         val probe = polled().first()
-        val sweep = expected(ProbeSignal.Tier.TSIP, -6)
+        val sweep = expected()
         var clipped = 0
         for (i in sweep.indices) {
             val want = (30_000 + sweep[i]).coerceAtMost(Short.MAX_VALUE.toInt())
@@ -120,14 +118,14 @@ class ProbeMixerTest {
     fun `a server that takes a part, or nothing, gets the same stream`() {
         val whole = Sink()
         mixer.start(seed = 9)
-        mixer.play(ProbeSignal.Tier.SILENT, -12)
+        mixer.play()
         pump(whole, frames = 3 * rate, music = 500)
         val wholeProbes = polled().map { it.startFrame }
 
         val other = ProbeMixerTest()
         val pieces = Sink(takes = 1000)
         other.mixer.start(seed = 9)
-        other.mixer.play(ProbeSignal.Tier.SILENT, -12)
+        other.mixer.play()
         repeat(3 * rate / 4800) {
             pieces.refuseNext = it % 7 == 3
             other.pump(pieces, frames = 4800, music = 500, bufferFrames = 4800)
@@ -139,59 +137,27 @@ class ProbeMixerTest {
     }
 
     @Test
-    fun `probes follow each other at the gaps, and a change takes effect at the next probe`() {
+    fun `probes follow each other at the gaps, and a stop takes effect at the next probe`() {
         val sink = Sink()
         mixer.start(seed = 3)
-        val first = mixer.play(ProbeSignal.Tier.AIR, -12)
-        assertEquals(first, mixer.play(ProbeSignal.Tier.AIR, -12))
-        pump(sink, frames = 4 * rate)
-        val louder = mixer.play(ProbeSignal.Tier.AIR, -6)
-        pump(sink, frames = 2 * rate)
-        val next = mixer.play(ProbeSignal.Tier.TSIP, -12)
-        pump(sink, frames = 2 * rate)
+        mixer.play()
+        pump(sink, frames = 8 * rate)
         mixer.stop()
         pump(sink, frames = 2 * rate)
         val probes = polled()
 
-        assertEquals(listOf(first, louder, next), probes.map { it.generation }.distinct())
         assertEquals(probes.indices.toList(), probes.map { it.seq })
-        val length = expected(ProbeSignal.Tier.AIR, -12).size
+        val sweep = expected()
         for ((a, b) in probes.zipWithNext()) {
-            val gapMs = (b.startFrame - a.startFrame - length) * 1000.0 / rate
+            val gapMs = (b.startFrame - a.startFrame - sweep.size) * 1000.0 / rate
             assertTrue("gap $gapMs ms", gapMs >= ProbeSignal.MIN_GAP_MS && gapMs <= ProbeSignal.MAX_GAP_MS)
         }
         val gaps = probes.zipWithNext { a, b -> b.startFrame - a.startFrame }
         assertTrue("the gaps must differ", gaps.distinct().size > gaps.size / 2)
-        // A probe that began before the change or the stop is played to its end.
-        val tsip = expected(ProbeSignal.Tier.TSIP, -12)
+        // A probe that began before the stop is played to its end.
         val last = probes.last()
-        assertEquals(ProbeSignal.Tier.TSIP, last.tier)
-        assertArrayEquals(tsip, ShortArray(tsip.size) { sink.left(last.startFrame + it) })
+        assertArrayEquals(sweep, ShortArray(sweep.size) { sink.left(last.startFrame + it) })
         assertTrue(last.startFrame < 8L * rate)
-        for (frame in last.startFrame + tsip.size until 10L * rate) assertEquals(0, sink.left(frame).toInt())
-    }
-
-    @Test
-    fun `a pair puts the lower half on the left and the upper half on the right, from the same frame`() {
-        val sink = Sink()
-        mixer.start(seed = 5)
-        val pair = mixer.playPair(ProbeSignal.Tier.TSIP, -6)
-        assertEquals(pair, mixer.playPair(ProbeSignal.Tier.TSIP, -6))
-        pump(sink, frames = 2 * rate)
-        val alone = mixer.play(ProbeSignal.Tier.TSIP, -6)
-        pump(sink, frames = 2 * rate)
-        val probes = polled()
-
-        val paired = probes.filter { it.generation == pair }
-        assertTrue(paired.isNotEmpty() && paired.all { it.pair })
-        assertTrue("a sweep alone is not the pair's", alone != pair && probes.filter { it.generation == alone }.none { it.pair })
-        val low = expected(ProbeSignal.Tier.TSIP, -6, ProbeSignal.Half.LOW)
-        val high = expected(ProbeSignal.Tier.TSIP, -6, ProbeSignal.Half.HIGH)
-        val start = paired.first().startFrame
-        assertArrayEquals(low, ShortArray(low.size) { sink.left(start + it) })
-        assertArrayEquals(high, ShortArray(high.size) { sink.right(start + it) })
-        val single = probes.first { it.generation == alone }.startFrame
-        val whole = expected(ProbeSignal.Tier.TSIP, -6)
-        assertArrayEquals(whole, ShortArray(whole.size) { sink.right(single + it) })
+        for (frame in last.startFrame + sweep.size until 10L * rate) assertEquals(0, sink.left(frame).toInt())
     }
 }

@@ -35,14 +35,9 @@ class ProbeSignalTest {
     }
 
     @Test
-    fun `every measured layer keeps its sidelobes under the limit`() {
-        for (tier in ProbeSignal.Tier.entries) {
-            val (db, atMs) = worstSidelobe(detector.template(tier))
-            assertTrue(
-                "$tier: sidelobe %.1f dB at %.1f ms".format(db, atMs),
-                db < ProbeSignal.MAX_SIDELOBE_DB,
-            )
-        }
+    fun `the measured layer keeps its sidelobes under the limit`() {
+        val (db, atMs) = worstSidelobe(detector.template)
+        assertTrue("sidelobe %.1f dB at %.1f ms".format(db, atMs), db < ProbeSignal.MAX_SIDELOBE_DB)
     }
 
     @Test
@@ -77,10 +72,8 @@ class ProbeSignalTest {
     @Test
     fun `a rendered probe peaks at its level, also at 44100 Hz`() {
         for (streamRate in intArrayOf(44_100, 48_000)) {
-            for (tier in ProbeSignal.Tier.entries) {
-                val peak = ProbeSignal.render(tier, streamRate, tier.maxLevelDbfs).maxOf { abs(it) }
-                assertEquals("$tier at $streamRate", tier.maxLevelDbfs.toDouble(), 20 * log10(peak.toDouble()), 0.1)
-            }
+            val peak = ProbeSignal.render(streamRate).maxOf { abs(it) }
+            assertEquals("at $streamRate", ProbeSignal.LEVEL_DBFS.toDouble(), 20 * log10(peak.toDouble()), 0.1)
         }
     }
 

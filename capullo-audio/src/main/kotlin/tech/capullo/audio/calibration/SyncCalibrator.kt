@@ -2062,8 +2062,7 @@ class SyncCalibrator(
         /**
          * Undo a calibration run that a process death interrupted. If [journal] still holds
          * originals, the previous run never reached its finally, so restore each client's
-         * pre-run latency via [setLatency], volume via [setVolume] and, for one an ultrasound
-         * run had tagged for a pair, its channel via [setChannel]; then clear the journal.
+         * pre-run latency via [setLatency] and volume via [setVolume], then clear the journal.
          * Call once at host startup
          * (after the server control connection is up) BEFORE any new run. Safe to call when
          * no journal exists (returns empty). Returns the restored client ids. [runLog] gets the
@@ -2074,7 +2073,6 @@ class SyncCalibrator(
             setLatency: suspend (clientId: String, latencyMs: Int) -> Unit,
             setVolume: suspend (clientId: String, muted: Boolean, percent: Int) -> Unit,
             runLog: CalibrationLog? = null,
-            setChannel: (suspend (clientId: String, channel: String) -> Unit)? = null,
         ): List<String> {
             val pending = journal.load() ?: return emptyList()
             runLog.w(TAG, "recovering ${pending.size} client(s) from an interrupted run: ${pending.keys}")
@@ -2088,7 +2086,6 @@ class SyncCalibrator(
             pending.forEach { (id, s) ->
                 setLatency(id, s.latencyMs)
                 setVolume(id, s.volumeMuted, s.volumePercent)
-                if (s.channel != null) setChannel?.invoke(id, s.channel)
             }
             journal.clear()
             return pending.keys.toList()
