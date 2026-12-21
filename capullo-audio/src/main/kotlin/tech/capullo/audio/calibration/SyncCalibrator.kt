@@ -105,17 +105,22 @@ class SyncCalibrator(
          *  ([tech.capullo.audio.snapcast.DeviceState.outputVolume]); null when it reports none.
          *  The ultrasound run gives a target at 0 no turn; the music run does not read it. */
         val outputVolume: Int? = null,
+        /** Where its phone says it plays ([tech.capullo.audio.snapcast.DeviceState.outputType]);
+         *  null when it reports none. The ultrasound run's level round does not compare the
+         *  reference when it is the phone's own speaker, next to the microphone. */
+        val outputType: String? = null,
     )
 
+    /** A run's end states carry the ultrasound run's [LevelReport], when it made one. */
     sealed class State {
         data object Idle : State()
         data class Running(val message: String) : State()
-        data class Done(val summary: String) : State()
+        data class Done(val summary: String, val levels: LevelReport? = null) : State()
 
         /** Some speakers are aligned and the rest were left out with nothing written (they
          *  do not hold still, or were not heard). Only [UltrasoundCalibrator] ends this way. */
-        data class Partly(val summary: String) : State()
-        data class Failed(val reason: String) : State()
+        data class Partly(val summary: String, val levels: LevelReport? = null) : State()
+        data class Failed(val reason: String, val levels: LevelReport? = null) : State()
     }
 
     private val _state = MutableStateFlow<State>(State.Idle)
