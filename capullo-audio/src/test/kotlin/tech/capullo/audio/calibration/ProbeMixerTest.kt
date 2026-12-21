@@ -160,4 +160,30 @@ class ProbeMixerTest {
         assertTrue(last.startFrame < 8L * rate)
         for (frame in last.startFrame + sweep.size until 10L * rate) assertEquals(0, sink.left(frame).toInt())
     }
+
+    @Test
+    fun `one chirp enters both channels at the frame asked for, after a probe that sounds, and only once`() {
+        val sink = Sink()
+        mixer.start(seed = 5)
+        mixer.play()
+        pump(sink, frames = rate / 10) // a probe starts at frame 0 and still sounds
+        mixer.stop()
+        mixer.chirp(fromFrame = rate / 20L) // under the probe: it waits for its end
+        pump(sink, frames = 3 * rate)
+        val sounds = polled()
+        val probe = sounds.single { !it.chirp }
+        val chirp = sounds.single { it.chirp }
+        val sweep = expected()
+
+        assertEquals(probe.seq + 1, chirp.seq)
+        assertEquals(probe.startFrame + sweep.size, chirp.startFrame)
+        val want = LevelChirp.render(rate).let { c -> ShortArray(c.size) { (c[it] * Short.MAX_VALUE).roundToInt().toShort() } }
+        assertArrayEquals(want, ShortArray(want.size) { sink.left(chirp.startFrame + it) })
+        assertArrayEquals(want, ShortArray(want.size) { sink.right(chirp.startFrame + it) })
+        for (frame in chirp.startFrame + want.size until 3L * rate) assertEquals(0, sink.left(frame).toInt())
+
+        mixer.chirp(fromFrame = 4L * rate) // in the future: it starts there exactly
+        pump(sink, frames = 2 * rate)
+        assertEquals(4L * rate, polled().single().startFrame)
+    }
 }

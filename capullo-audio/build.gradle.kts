@@ -31,6 +31,10 @@ android {
         // The contract-validation driver test (EnginePlaybackContractTest) is pure JVM - it drives
         // QueuePlaybackLoop against a FakeMediaPlayback, so Android framework calls return defaults.
         unitTests.isReturnDefaultValues = true
+        // ProbeLabReplayTest replays the lab captures (local only; absent in CI, where it is
+        // skipped) and needs 384 to 512 MB alone: in one JVM with the rest it outgrew the
+        // default 512 MB.
+        unitTests.all { it.maxHeapSize = "1g" }
     }
     // New DSL for Kotlin 2.3 / AGP 9.x (mirrors RadioCapullo, the known-good reference).
     kotlin {

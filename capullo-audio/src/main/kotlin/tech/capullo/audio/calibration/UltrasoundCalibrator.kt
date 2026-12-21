@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import tech.capullo.audio.calibration.SyncCalibrator.CalClient
 import tech.capullo.audio.calibration.SyncCalibrator.State
+import tech.capullo.audio.snapcast.DeviceState
 import java.util.Locale
 import java.util.TreeMap
 import kotlin.math.abs
@@ -75,8 +76,13 @@ import kotlin.math.roundToInt
  * build from before the report) gets its turn as before. With the reference at 0 nothing can
  * be measured, and the run does not start.
  *
- * Volume is not balanced here: a probe above 12 kHz says nothing about how loud a speaker is
- * to people.
+ * **Levels.** A probe above 12 kHz says nothing about how loud a speaker is to people, so a run
+ * that found the reference ends with a level round ([LevelChirp]): once the volumes are given
+ * back, a chirp that nobody plays gives the room's own energy, then each speaker plays one
+ * chirp alone, at its users' own volume. The report ([LevelReport]) gives each against the
+ * reference, at this phone; nothing is written from it (owner's decisions, 2026-12-21). The
+ * reference played through this phone's own speaker sits next to the microphone: it plays no
+ * chirp, and the others are given against the loudest of them.
  */
 class UltrasoundCalibrator(
     private val mixer: ProbeMixer,
@@ -228,6 +234,9 @@ class UltrasoundCalibrator(
         var leasedAt = 0
         var raisedFrom = 0
 
+        /** Capture index from which the volumes given back are heard. */
+        var quietFrom = 0
+
         /** Capture index of stream frame 0, as the clocks have it; exact enough to say where
          *  a lag can be, and the same for every probe, which is all a lag needs. */
         var anchor = 0L
@@ -337,7 +346,8 @@ class UltrasoundCalibrator(
             mixer.start(seed)
             raise(run)
             zero(run, clients.filter { it.id !in known && it.latencyMs != 0 })
-            outcome = measure(run, note)
+            val measured = measure(run)
+            if (measured != null) outcome = finish(run, measured.outcome, levels(run, measured), note)
         } catch (e: CancellationException) {
             cancelled = true
             throw e
@@ -347,13 +357,7 @@ class UltrasoundCalibrator(
             mixer.stop()
             capture.close()
             withContext(NonCancellable) {
-                // Down before the unmutes: never every speaker at once at the raised volume. A
-                // phone applies the lease's end about 0.1 s after it is published (rig,
-                // 2026-12-10); an unmute is heard 0.3 s or more after it is sent.
-                if (run.raised.isNotEmpty()) {
-                    publishOsBoost?.invoke(emptyMap(), 0)
-                    delay(BOOST_RELEASE_MS)
-                }
+                release(run)
                 if (cancelled) {
                     // As [SyncCalibrator]'s cancelled run: a write that has to wait is where a
                     // cancelled coroutine stops, so every client is written back blindly.
@@ -399,6 +403,18 @@ class UltrasoundCalibrator(
         run.leasedAt = now
     }
 
+    /** Ends the lease, and the phones put their volumes back; true when there was one. Before
+     *  the unmutes at the end, so that no two speakers play at once at the raised volume: a
+     *  phone applies the lease's end about 0.1 s after it is published (rig, 2026-12-10), and an
+     *  unmute is heard 0.3 s or more after it is sent. */
+    private suspend fun release(run: Run): Boolean {
+        if (run.raised.isEmpty()) return false
+        publishOsBoost?.invoke(emptyMap(), 0)
+        run.raised = emptyMap()
+        delay(BOOST_RELEASE_MS)
+        return true
+    }
+
     /**
      * Writes latency 0 for [fresh], the new speakers that have another, and reads it back. They
      * are measured from there; one that gets no latency of its own goes back to its value of
@@ -414,7 +430,18 @@ class UltrasoundCalibrator(
         run.clients = run.clients.map { if (it.id in run.zeroed) it.copy(latencyMs = 0) else it }
     }
 
-    private suspend fun measure(run: Run, note: String): Outcome {
+    /** What [measure] leaves for the level round and the summary. */
+    private class Measured(
+        val outcome: Outcome,
+        /** Where the reference's sound arrives, in samples after it entered the stream. */
+        val referenceLag: Int,
+        /** The same per target whose place is known now (aligned or corrected), else null. */
+        val lags: Map<String, Int?>,
+    )
+
+    /** The rounds of turns and the corrections; null when the run failed before them, which
+     *  it says itself. */
+    private suspend fun measure(run: Run): Measured? {
         while (run.capture.available() == 0) {
             if (run.capture.ended) throw CaptureEnded()
             delay(POLL_MS)
@@ -442,14 +469,14 @@ class UltrasoundCalibrator(
                                 "12 kHz, or it is too quiet; nothing written"
                     },
                 )
-                return Outcome.FAILED
+                return null
             }
             if (!first.steady || run.toMs(first.spread.toDouble()) > UNSTABLE_SPREAD_MS) {
                 fail(
                     "${reference.name}, the reference, is unstable: its arrivals spread " +
                         "${fmt(run.toMs(first.spread.toDouble()))} ms; nothing written",
                 )
-                return Outcome.FAILED
+                return null
             }
             val center = first.median.roundToInt()
             targetsHeard = firstTurns(run, targets, center)
@@ -470,7 +497,7 @@ class UltrasoundCalibrator(
                 "the stream's timeline moved in both rounds (a pause, a seek or a restart of " +
                     "the broadcast?); nothing written",
             )
-            return Outcome.FAILED
+            return null
         }
 
         val corrections = LinkedHashMap<String, Int>()
@@ -542,24 +569,144 @@ class UltrasoundCalibrator(
             good > 0 && _verdicts.values.none { it is Verdict.Failed && !it.unsteady } -> Outcome.PARTLY
             else -> Outcome.FAILED
         }
-        val summary = (targets + run.silent).joinToString("; ") { describe(run, it, _verdicts.getValue(it.id)) } + note
+        val referenceLag = referenceHeard.median.roundToInt()
+        val lags = targets.associate { target ->
+            target.id to when (val verdict = _verdicts[target.id]) {
+                is Verdict.Aligned -> referenceLag + run.ms(verdict.offsetMs)
+                is Verdict.Corrected -> referenceLag + run.ms(verdict.residualMs)
+                else -> null
+            }
+        }
+        return Measured(outcome, referenceLag, lags)
+    }
+
+    /** Says how the run ended, with the level report at the end of the summary. */
+    private fun finish(run: Run, outcome: Outcome, levels: LevelReport?, note: String): Outcome {
+        val summary = (run.clients.drop(1) + run.silent).joinToString("; ") { describe(run, it, _verdicts.getValue(it.id)) } +
+            note + (levels?.let { "; " + it.summary() } ?: "")
         when (outcome) {
             Outcome.CALIBRATED -> {
                 runLog.i(TAG, "done: $summary")
-                _state.value = State.Done(summary)
+                _state.value = State.Done(summary, levels)
             }
 
             Outcome.PARTLY -> {
                 runLog.i(TAG, "partly: $summary")
-                _state.value = State.Partly(summary)
+                _state.value = State.Partly(summary, levels)
             }
 
             Outcome.FAILED -> {
                 runLog.i(TAG, "failed: $summary")
-                _state.value = State.Failed(summary)
+                _state.value = State.Failed(summary, levels)
             }
         }
         return outcome
+    }
+
+    /**
+     * The level round (class comment): the lease ends, a chirp that nobody plays gives the
+     * room's energy, then each speaker of the run plays one alone. A speaker whose place is
+     * known is looked for within [SEARCH_HALF_MS] of it, any other where a target can be. Null
+     * when the microphone stopped or a chirp never entered the stream: the run's result stands
+     * without it.
+     */
+    private suspend fun levels(run: Run, measured: Measured): LevelReport? {
+        mixer.stop()
+        if (release(run)) run.quietFrom = run.capture.available() + run.ms(BOOST_SETTLE_MS)
+        val reference = run.clients.first()
+        val nextToMic = reference.outputType == DeviceState.SPEAKER
+        val filter = LevelChirp.Filter(run.rate)
+        val referenceLag = measured.referenceLag
+        val half = run.ms(SEARCH_HALF_MS)
+        val heard = LinkedHashMap<String, Double?>()
+        try {
+            progress("levels: a sweep that no speaker plays, for the room's own sound")
+            val noise = chirp(run, filter, null, referenceLag, referenceLag)?.first ?: return noChirp()
+            for (client in if (nextToMic) run.clients.drop(1) else run.clients) {
+                val lag = if (client === reference) referenceLag else measured.lags[client.id]
+                val from = lag?.let { it - half } ?: maxOf(referenceLag - run.ms(TARGET_EARLY_MS), 0)
+                val until = lag?.let { it + half } ?: (referenceLag + run.ms(TARGET_LATE_MS))
+                progress("levels: ${client.name} plays a soft sweep alone, at its own volume")
+                val (energy, arrival) = chirp(run, filter, client, from, until) ?: return noChirp()
+                val snrDb = 10 * log10(energy / noise)
+                val levelDb = (10 * log10((energy - noise) / filter.unitEnergy)).takeIf { snrDb >= MIN_LEVEL_SNR_DB }
+                heard[client.id] = levelDb
+                runLog.i(
+                    TAG,
+                    "level: ${client.name} " + (levelDb?.let { "${fmt(it)} dB against the sweep as played" } ?: "not heard") +
+                        ", ${fmt(snrDb)} dB over the room, arrival ${fmt(run.toMs(arrival.toDouble()))} ms",
+                )
+            }
+        } catch (_: CaptureEnded) {
+            runLog.w(TAG, "levels: the microphone stopped; no level report")
+            return null
+        }
+        val anchor = if (!nextToMic && heard[reference.id] != null) {
+            reference.id
+        } else {
+            heard.filterKeys { it != reference.id }.filterValues { it != null }.maxByOrNull { it.value!! }?.key
+        }
+        val anchorDb = anchor?.let { heard.getValue(it) }
+        return LevelReport(
+            anchor,
+            run.clients.associate { client ->
+                client.id to LevelReport.Speaker(
+                    name = client.name,
+                    db = anchorDb?.let { a -> heard[client.id]?.let { it - a } },
+                    volumePercent = client.volumePercent,
+                    outputVolume = client.outputVolume,
+                    nextToMic = nextToMic && client === reference,
+                )
+            },
+        )
+    }
+
+    private fun noChirp(): LevelReport? {
+        runLog.w(TAG, "levels: a sweep did not enter the stream within ${CHIRP_WAIT_MS / 1000} s; no level report")
+        return null
+    }
+
+    /**
+     * One chirp, heard with [active] alone, or with every speaker muted when null. Its arrival
+     * is the filter's strongest answer from [lagFrom] until [lagUntil]; returns the energy
+     * there and that lag, or null when the chirp did not enter the stream in time. It is asked
+     * for so that its earliest arrival comes once [active] can be heard, and the volumes given
+     * back too.
+     */
+    private suspend fun chirp(run: Run, filter: LevelChirp.Filter, active: CalClient?, lagFrom: Int, lagUntil: Int): Pair<Double, Int>? {
+        val start = run.capture.available()
+        run.capture.forget(start)
+        if (active == null) {
+            for (client in run.clients + run.silent) {
+                if (run.muted[client.id] == true) continue
+                control.sendSetVolume(client.id, muted = true, percent = client.volumePercent)
+                run.muted[client.id] = true
+            }
+        } else {
+            solo(run, active.id)
+        }
+        val ready = if (active == null) start + run.ms(TURN_SETTLE_MS) else maxOf(start + run.ms(UNMUTE_GRACE_MS), run.quietFrom)
+        val polled = run.probes.size
+        mixer.chirp(maxOf(ready + filter.before - lagFrom - run.anchor, 0L))
+        var sound: ProbeMixer.Probe? = null
+        while (sound == null) {
+            delay(POLL_MS)
+            if (run.capture.ended) throw CaptureEnded()
+            take(run)
+            sound = run.probes.subList(polled, run.probes.size).firstOrNull { it.chirp }
+            if (sound == null && run.capture.available() - start > run.ms(CHIRP_WAIT_MS)) return null
+        }
+        val from = run.zero(sound) + lagFrom - filter.before
+        val count = lagUntil - lagFrom + filter.before + filter.after + 1
+        val until = from + count - 1 + filter.template.size
+        while (run.capture.available() < until) {
+            if (run.capture.ended) throw CaptureEnded()
+            delay(POLL_MS)
+        }
+        val answers = filter.scan(run.capture.read(from, until), count)
+        var arrival = filter.before
+        for (i in filter.before..filter.before + lagUntil - lagFrom) if (abs(answers[i]) > abs(answers[arrival])) arrival = i
+        return filter.energy(answers, arrival) to lagFrom + arrival - filter.before
     }
 
     /**
@@ -1170,6 +1317,13 @@ class UltrasoundCalibrator(
         private const val LATENCY_SETTLE_MS = 3_000L
         private const val READBACK_MS = 600L
         private const val POLL_MS = 100L
+
+        /** A speaker's chirp below this over the room's own energy is "not heard here": wave 3's
+         *  rule for a measurable reading (`est4.py`, `MIN_SNR`). */
+        private const val MIN_LEVEL_SNR_DB = 10.0
+
+        /** A chirp asked for and not in the stream after this: the broadcast stopped. */
+        private const val CHIRP_WAIT_MS = 5_000
 
         private fun fmt(value: Double) = String.format(Locale.US, "%.1f", value)
 

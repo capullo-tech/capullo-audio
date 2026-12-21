@@ -16,6 +16,7 @@ import org.junit.Test
 import tech.capullo.audio.calibration.SyncCalibrator.CalClient
 import tech.capullo.audio.calibration.UltrasoundCalibrator.Outcome
 import tech.capullo.audio.calibration.UltrasoundCalibrator.Verdict
+import tech.capullo.audio.snapcast.DeviceState
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random
@@ -53,6 +54,8 @@ class UltrasoundCalibratorTest {
         val initialLatencyMs: Int = 0,
         /** The media volume its phone reports, in percent. Null: it reports none. */
         val reportsVolume: Int? = null,
+        /** Where its phone says it plays. */
+        val outputType: String? = null,
     ) {
         var latencyMs = initialLatencyMs
         var muted = initiallyMuted
@@ -268,7 +271,10 @@ class UltrasoundCalibratorTest {
             memory = memory,
             publishOsBoost = { targets, leaseMs -> room.boost(targets, leaseMs) },
             raiseVolumes = raiseVolumes,
-            runLog = { log += it },
+            runLog = {
+                log += it
+                room.order += "log $it"
+            },
             seed = 42,
         )
         val clients = speakers.map {
@@ -279,6 +285,7 @@ class UltrasoundCalibratorTest {
                 volumePercent = 100,
                 muted = it.initiallyMuted,
                 outputVolume = it.reportsVolume,
+                outputType = it.outputType,
             )
         }
         suspend fun run() = calibrator.calibrate(clients)
@@ -321,8 +328,11 @@ class UltrasoundCalibratorTest {
         assertEquals(1, journal.saved)
 
         // Round: box (as found), near, late, each target once more, box. Verify: box (still
-        // on), late, box. Then all.
-        assertEquals(listOf("near", "late", "near", "late", "box", "late", "box", "near", "late"), unmutes())
+        // on), late, box. Levels, after a sweep with all muted: box, near, late. Then all.
+        assertEquals(
+            listOf("near", "late", "near", "late", "box", "late", "box", "box", "near", "late", "box", "near"),
+            unmutes(),
+        )
         val on = room.speakers.map { it.id }.toMutableSet()
         var most = 0
         for ((index, call) in room.volumeCalls.withIndex()) {
@@ -611,7 +621,7 @@ class UltrasoundCalibratorTest {
 
         assertNull(verdict("off"))
         assertTrue(room.volumeCalls.none { it.first == "off" })
-        assertTrue((calibrator.state.value as SyncCalibrator.State.Done).summary.endsWith("skipped (muted): off"))
+        assertTrue((calibrator.state.value as SyncCalibrator.State.Done).summary.contains("; skipped (muted): off; levels here"))
         assertRoomAsBefore("late")
     }
 
@@ -636,7 +646,8 @@ class UltrasoundCalibratorTest {
         assertTrue(room.boosts.none { "zero" in it })
         assertEquals(kept, memory.known["zero"])
         val summary = (calibrator.state.value as SyncCalibrator.State.Partly).summary
-        assertTrue(summary, summary.endsWith("zero: skipped: its media volume is 0"))
+        assertTrue(summary, summary.contains("zero: skipped: its media volume is 0"))
+        assertFalse(summary, "zero " in summary.substringAfter("levels here"))
         assertRoomAsBefore("late")
     }
 
@@ -734,7 +745,6 @@ class UltrasoundCalibratorTest {
         assertTrue(room.boosts.toString(), room.boosts.dropLast(1).all { it == lease })
         assertEquals(room.boosts.toString(), emptyMap<String, Int>(), room.boosts.last())
         assertTrue(room.order.toString(), room.order.indexOf("lease end") < room.order.indexOfLast { it.endsWith(" unmute") })
-        assertTrue(room.order.toString(), room.order.indexOf("lease end") > room.order.indexOfLast { it.endsWith(" mute") })
         assertRoomAsBefore("quiet")
     }
 
@@ -795,6 +805,52 @@ class UltrasoundCalibratorTest {
         assertTrue(reason, "did not hold" in reason && "30 ms as before" in reason)
         assertNull(memory.known["stuck"])
         assertRoomAsBefore()
+    }
+
+    @Test
+    fun `the level round gives each speaker against the reference at its own volume, and one not heard says so`() = scene(
+        box,
+        Speaker("loud", lagMs = 1205.0, gain = 0.1f),
+        // Found at the raised volume; the level is at its own, 12 dB under the reference.
+        Speaker("soft", lagMs = 1260.0, gain = 0.0125f, boostedGain = 0.05f),
+        Speaker("mute", lagMs = 1250.0, gain = 0f),
+    ) {
+        assertEquals(Outcome.PARTLY, run())
+
+        val state = calibrator.state.value as SyncCalibrator.State.Partly
+        val report = state.levelReport!!
+        assertEquals("box", report.anchorId)
+        assertEquals(listOf("box", "loud", "soft", "mute"), report.speakers.keys.toList())
+        assertEquals(0.0, report.speakers.getValue("box").db!!, 0.01)
+        assertEquals(6.0, report.speakers.getValue("loud").db!!, 1.0)
+        assertEquals(-12.0, report.speakers.getValue("soft").db!!, 1.0)
+        assertNull(report.speakers.getValue("mute").db)
+        assertTrue(state.summary, state.summary.endsWith("levels here against box: loud 6 dB louder, soft 12 dB quieter, mute not heard"))
+        assertEquals(4, log.count { it.startsWith("I level: ") })
+        // At the users' own volumes: the lease ended before the first sweep.
+        assertTrue(room.order.toString(), room.order.indexOf("lease end") < room.order.indexOfFirst { it.startsWith("log I levels:") })
+        assertRoomAsBefore("soft")
+    }
+
+    @Test
+    fun `a reference on this phone's own speaker plays no sweep, and the others are given against the loudest of them`() = scene(
+        Speaker("box", lagMs = 1200.0, outputType = DeviceState.SPEAKER),
+        Speaker("loud", lagMs = 1205.0, gain = 0.1f),
+        Speaker("soft", lagMs = 1260.0, gain = 0.025f),
+    ) {
+        assertEquals(Outcome.CALIBRATED, run())
+
+        val state = calibrator.state.value as SyncCalibrator.State.Done
+        val report = state.levelReport!!
+        assertEquals("loud", report.anchorId)
+        assertTrue(report.speakers.getValue("box").nextToMic)
+        assertEquals(-12.0, report.speakers.getValue("soft").db!!, 1.0)
+        assertTrue(
+            state.summary,
+            state.summary.endsWith("levels here against loud, the loudest (box plays on this phone's own speaker, next to the mic): soft 12 dB quieter"),
+        )
+        assertEquals(listOf("loud", "soft"), log.filter { it.startsWith("I level: ") }.map { it.split(" ")[2] })
+        assertRoomAsBefore("soft")
     }
 
     /** The first probe that enters the stream in the two seconds after the run, or null. */

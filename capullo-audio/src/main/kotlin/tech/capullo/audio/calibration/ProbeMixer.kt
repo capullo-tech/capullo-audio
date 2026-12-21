@@ -14,13 +14,14 @@ import kotlin.math.roundToInt
  * what makes a stream position mean something. A probe that came through a network source
  * would have no position the calibrator knows.
  *
- * Two sides. The calibrator calls [start], [play], [stop] and [poll] from any thread. The
- * writers of PCM call [write], one at a time: [write] holds its own lock, since the app may
+ * Two sides. The calibrator calls [start], [play], [chirp], [stop] and [poll] from any thread.
+ * The writers of PCM call [write], one at a time: [write] holds its own lock, since the app may
  * write from more than one thread (the sink's writer and its keep-alive, an error tone).
  * While nothing is played, [write] hands the caller's buffer on untouched.
  *
- * The music is not ducked and a probe is not cut: [stop] takes effect at the next probe, the
- * one that sounds is played to its end (a cut sweep clicks).
+ * The music is not ducked and a sound is not cut: [stop] takes effect at the next probe, the
+ * one that sounds is played to its end (a cut sweep clicks). Probes and the level round's
+ * chirp ([LevelChirp]) never overlap: one waits for the other to end.
  */
 class ProbeMixer(
     val sampleRate: Int,
@@ -29,14 +30,16 @@ class ProbeMixer(
 ) {
 
     /**
-     * One probe in the stream. [startFrame] counts the frames that entered the server since
-     * this mixer was made; [writtenNanos] is when the write that holds the first frame was
-     * made, which is before it is heard by the server's buffer and the client's latency.
+     * One sound in the stream: a probe, or with [chirp] the level round's sweep. [startFrame]
+     * counts the frames that entered the server since this mixer was made; [writtenNanos] is
+     * when the write that holds the first frame was made, which is before it is heard by the
+     * server's buffer and the client's latency. Probes and chirps share one [seq].
      */
     class Probe(
         val seq: Int,
         val startFrame: Long,
         val writtenNanos: Long,
+        val chirp: Boolean = false,
     )
 
     /** Where the mixed PCM goes: the server's ring. Returns the bytes it took. */
@@ -45,11 +48,12 @@ class ProbeMixer(
     }
 
     private val frameBytes = channels * 2
-    private val samples by lazy {
-        val sweep = ProbeSignal.render(sampleRate)
-        ShortArray(sweep.size) { (sweep[it] * Short.MAX_VALUE).roundToInt().toShort() }
-    }
+    private val samples by lazy { pcm(ProbeSignal.render(sampleRate)) }
+    private val chirpSamples by lazy { pcm(LevelChirp.render(sampleRate)) }
     private val reports = ConcurrentLinkedQueue<Probe>()
+
+    /** The frame from which one chirp is asked for, or -1. */
+    @Volatile private var chirpFrom = -1L
 
     @Volatile private var gaps: ProbeSignal.Gaps? = null
 
@@ -59,6 +63,7 @@ class ProbeMixer(
     private val writeLock = Any()
     private var position = 0L // bytes the server took
     private var playing = false
+    private var sound = ShortArray(0) // what plays while [playing]
     private var playingStart = 0L // frame
     private var nextStart = 0L // frame
     private var seq = 0
@@ -69,6 +74,7 @@ class ProbeMixer(
     @Synchronized
     fun start(seed: Long) {
         on = false
+        chirpFrom = -1
         reports.clear()
         gaps = ProbeSignal.Gaps(seed)
     }
@@ -84,6 +90,12 @@ class ProbeMixer(
     @Synchronized
     fun stop() {
         on = false
+    }
+
+    /** One chirp ([LevelChirp]), at [fromFrame] of the stream or at the first frame after it
+     *  that is free: one that is written already, or under a probe that sounds, is not. */
+    fun chirp(fromFrame: Long) {
+        chirpFrom = fromFrame
     }
 
     /** The next probe that entered the stream and was not polled yet, oldest first. */
@@ -104,7 +116,7 @@ class ProbeMixer(
         }
         position += written
         if (playing) {
-            val end = playingStart + samples.size
+            val end = playingStart + sound.size
             if (position / frameBytes >= end) {
                 playing = false
                 nextStart = end + (gaps?.next(sampleRate) ?: 0)
@@ -113,23 +125,29 @@ class ProbeMixer(
         written
     }
 
-    /** Fills [scratch] with the bytes plus the probe, or returns false if no probe touches
-     *  them. At most one probe per call: the next starts after this one has left. */
+    private fun pcm(sweep: FloatArray) = ShortArray(sweep.size) { (sweep[it] * Short.MAX_VALUE).roundToInt().toShort() }
+
+    /** Fills [scratch] with the bytes plus the sound, or returns false if no sound touches
+     *  them. At most one sound per call: the next starts after this one has left. */
     private fun mix(buffer: ByteBuffer, offset: Int, length: Int): Boolean {
-        if (!playing && (!on || gaps == null)) return false
+        val asked = chirpFrom
+        if (!playing && asked < 0 && (!on || gaps == null)) return false
         // Writes are whole frames, and the server's ring holds whole frames, so it takes whole
         // frames (lib-snapcast-android, `JniPcmStream`): a position is always a frame's start.
         val first = position / frameBytes
         val end = first + length / frameBytes
         if (!playing) {
-            val start = maxOf(nextStart, first)
-            if (start >= end) return false
+            val chirp = asked >= 0
+            val start = maxOf(if (chirp) asked else nextStart, first)
+            if ((!chirp && (!on || gaps == null)) || start >= end) return false
             playing = true
             playingStart = start
-            reports += Probe(seq++, start, nanoTime())
+            sound = if (chirp) chirpSamples else samples
+            if (chirp) chirpFrom = -1
+            reports += Probe(seq++, start, nanoTime(), chirp)
         }
         val from = maxOf(first, playingStart)
-        val until = minOf(end, playingStart + samples.size)
+        val until = minOf(end, playingStart + sound.size)
         if (from >= until) return false
 
         if (scratch.capacity() < length) {
@@ -139,7 +157,7 @@ class ProbeMixer(
         scratch.clear()
         scratch.put(buffer.duplicate().apply { limit(offset + length).position(offset) })
         for (frame in from until until) {
-            val sample = samples[(frame - playingStart).toInt()]
+            val sample = sound[(frame - playingStart).toInt()]
             val at = (frame - first).toInt() * frameBytes
             for (channel in 0 until channels) {
                 val index = at + channel * 2

@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import tech.capullo.audio.calibration.LevelReport
 import tech.capullo.audio.snapcast.Group
 import tech.capullo.audio.snapcast.deviceState
 import tech.capullo.audio.snapcast.isLocal
@@ -56,6 +58,9 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 private enum class KnobMode { LATENCY, VOLUME }
+
+/** A speaker played alone ([SnapcastControlSheet]'s solo), and every mute as it was before. */
+private data class Solo(val id: String, val mutedBefore: Map<String, Boolean>)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -92,6 +97,9 @@ fun SnapcastControlSheet(
     onStartFresh: (() -> Unit)? = null,
     // The line under the buttons: [calibrationStatusText] of the calibration's state.
     calibrationStatus: String = "",
+    // What the last ultrasound run heard of each speaker's level at this phone: a line on each
+    // card while the volumes it was made at hold ([LevelReport.cardText]). Null: no line.
+    levelReport: LevelReport? = null,
     httpPort: Int = 1680,
     // Broadcaster's public (tunnel) link, shown by the QR dialog's Cloudflare chip.
     publicLink: PublicLinkState = PublicLinkState.Off,
@@ -103,6 +111,32 @@ fun SnapcastControlSheet(
     val connectedClients = remember(groups) {
         groups.flatMap { it.clients }.filter { it.connected }
     }
+
+    // Solo: one speaker alone, to hear it by ear. Every mute as it was when it began comes back
+    // on a second tap and when the sheet closes, also for a client that dropped meanwhile (the
+    // server keeps its mute for when it comes back); another card's solo moves it there. Not
+    // while a calibration runs, which owns the mutes then, and a calibration waits for it to end.
+    var solo by remember { mutableStateOf<Solo?>(null) }
+    val knownClients by rememberUpdatedState(groups.flatMap { it.clients })
+    val sendVolume by rememberUpdatedState(onClientVolumeChange)
+    fun soloOn(id: String) {
+        val before = solo?.mutedBefore ?: connectedClients.associate { it.id to it.config.volume.muted }
+        // Mutes first: never a second speaker on beside the one alone.
+        connectedClients.sortedBy { it.id == id }.forEach { sendVolume(it.id, it.id != id, it.config.volume.percent) }
+        solo = Solo(id, before)
+    }
+    fun soloOff() {
+        val ended = solo ?: return
+        solo = null
+        knownClients.filter { it.id in ended.mutedBefore }
+            .sortedBy { ended.mutedBefore[it.id] == false }
+            .forEach { sendVolume(it.id, ended.mutedBefore.getValue(it.id), it.config.volume.percent) }
+    }
+    DisposableEffect(Unit) { onDispose { soloOff() } }
+    // A run started elsewhere (the rig's hook) journals the mutes it finds and puts them back
+    // itself; a restore after it would undo that.
+    LaunchedEffect(calibrationRunning) { if (calibrationRunning) solo = null }
+    val soloAllowed = connectedClients.size > 1 && !calibrationRunning && !(isStreamLocked && !isBroadcaster)
     val sheetState = rememberModalBottomSheetState()
     // When a 3rd client connects (second row), expand the sheet so both rows are
     // immediately visible without the user needing to drag up manually.
@@ -199,7 +233,7 @@ fun SnapcastControlSheet(
                                 .size(40.dp)
                                 .clip(CircleShape)
                                 .combinedClickable(
-                                    enabled = !calibrationRunning,
+                                    enabled = !calibrationRunning && solo == null,
                                     onClick = start,
                                     onLongClick = onStartFresh?.let { { confirmStartFresh = true } },
                                 ),
@@ -467,6 +501,7 @@ fun SnapcastControlSheet(
                     val isSelf = client.isLocal(localClientId)
                     val editable = !(isStreamLocked && !isBroadcaster && !isSelf)
                     val deviceState = client.deviceState
+                    val clientSolo = solo
                     ClientCard(
                         name = displayName,
                         output = deviceState.outputLabel,
@@ -475,6 +510,9 @@ fun SnapcastControlSheet(
                         muted = client.config.volume.muted,
                         volume = (dragClientVols[client.id]?.toFloat() ?: client.config.volume.percent.toFloat()) / 100f,
                         latency = client.config.latency,
+                        level = levelReport?.cardText(client.id) { id ->
+                            connectedClients.firstOrNull { it.id == id }?.let { it.config.volume.percent to it.deviceState.outputVolume }
+                        },
                         isSnapclient = !isBroadcaster,
                         editable = editable,
                         onVolumeChange = { percent ->
@@ -503,6 +541,12 @@ fun SnapcastControlSheet(
                         } else {
                             null
                         },
+                        soloed = clientSolo?.id == client.id,
+                        onSolo = if (soloAllowed) {
+                            { if (clientSolo?.id == client.id) soloOff() else soloOn(client.id) }
+                        } else {
+                            null
+                        },
                     )
                 }
             }
@@ -521,6 +565,8 @@ private fun ClientCard(
     // client that reports nothing. The web player shows the same (`cState` in its index.html).
     output: String? = null,
     volumeZero: Boolean = false,
+    // The level report's line for this speaker, under the name; null for none.
+    level: String? = null,
     channelTag: String?,
     muted: Boolean,
     volume: Float,
@@ -531,6 +577,9 @@ private fun ClientCard(
     onMutedToggle: (Boolean, Int) -> Unit,
     onLatencyChange: (Int) -> Unit,
     onChannelCycle: (() -> Unit)? = null,
+    // Solo: this speaker alone ([soloed]), or back; null hides the button.
+    soloed: Boolean = false,
+    onSolo: (() -> Unit)? = null,
 ) {
     var mutedState by remember(muted) { mutableStateOf(muted) }
     var volumeState by remember(volume) { mutableFloatStateOf(volume) }
@@ -574,6 +623,15 @@ private fun ClientCard(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
                         maxLines = 1,
                     )
+                    if (level != null) {
+                        Text(
+                            text = level,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -628,6 +686,26 @@ private fun ClientCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onError,
                     fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        if (onSolo != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 8.dp, bottom = 8.dp)
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(if (soloed) MaterialTheme.colorScheme.primary else Color.Transparent)
+                    .clickable(onClick = onSolo),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Hearing,
+                    contentDescription = if (soloed) "End solo: every speaker as before" else "Solo: hear this speaker alone",
+                    tint = if (soloed) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
