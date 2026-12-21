@@ -7,8 +7,8 @@ import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
- * The sounds the ultrasound run plays: one speaker at a time plays a probe the detector
- * knows exactly ([ProbeDetector]), while the music goes on.
+ * The sound the ultrasound run plays: one speaker at a time plays a probe the detector knows
+ * exactly ([ProbeDetector]), while the music goes on.
  *
  * A probe is one linear sweep in the top of the audio band, and nothing else. The owner cut
  * the list to these on 2026-12-09: no audible fallback and no audible layer over a sweep.
@@ -18,87 +18,27 @@ import kotlin.random.Random
  * fixed tones (a bell and a singing bowl were found 0 times on the rig), repeats, and an
  * exponential sweep with a harmonic copy of itself (the old "pew" matched itself 54 ms early
  * at -12 dB).
+ *
+ * The probe is TSIP: 12-16 kHz, 200 ms. Most people hear it, as a thin "tsip". The best numbers
+ * of the lab of 2026-12-09 (the razr's own speaker and three Bluetooth speakers on SBC at
+ * 44.1 kHz): 24 of 24 in silence, 21 of 21 another 12 dB down, 22 of 22 under music. It became
+ * every new speaker's first probe on 2026-12-10, and all 463 probes in the rig's run logs since
+ * were this one at [LEVEL_DBFS]; the quieter and higher sweeps that came before it are gone
+ * (owner's decision, 2026-12-21).
  */
 object ProbeSignal {
 
-    /**
-     * The ladder, from the least audible to the one most speakers pass. A known speaker's turn
-     * walks it down from the tier it was last found on; a new speaker's first probe is the last
-     * tier at its loudest. Sweeps, lengths and results are those of the rig of 2026-12-09 (the
-     * razr's own speaker and three Bluetooth speakers on SBC at 44.1 kHz; found out of played
-     * over all four). Nothing above about 20.5 kHz passes such a link, so no tier is above
-     * 20 kHz.
-     *
-     * [bandLoHz]..[bandHiHz] is the detector's band: the sweep plus a margin, the bands of the
-     * lab analysis. [startLevelDbfs] and [maxLevelDbfs] are peak levels: the weak chains
-     * (LIFETRONS, HK Neo) lost most 14-17 kHz and 18-20 kHz probes at -18 dBFS, so a turn
-     * starts 12 dB down and goes to -6 before it changes the tier. TSIP held at -18 dBFS too
-     * (21 of 21); it is given the same two levels, to keep one rule.
-     */
-    enum class Tier(
-        internal val fromHz: Int,
-        internal val toHz: Int,
-        internal val lengthMs: Int,
-        val bandLoHz: Int,
-        val bandHiHz: Int,
-        val startLevelDbfs: Int,
-        val maxLevelDbfs: Int,
-    ) {
-        /** 18-20 kHz, 400 ms. Heard by very few adults; by pets. 18 of 24 in silence, 14 of
-         *  20 under full-level music: three speakers of four (the HK Neo is dead above 16 to
-         *  17 kHz). */
-        SILENT(18_000, 20_000, 400, 17_500, 20_500, -12, -6),
+    /** The sweep's frequencies and length. */
+    internal const val FROM_HZ = 12_000
+    internal const val TO_HZ = 16_000
+    internal const val LENGTH_MS = 200
 
-        /** 14-17 kHz, 200 ms. A faint high chirp to younger ears. 24 of 24 in silence, 22 of
-         *  22 under full-level music. */
-        AIR(14_000, 17_000, 200, 13_500, 17_500, -12, -6),
+    /** The detector's band: the sweep plus a margin, the band of the lab analysis. */
+    const val BAND_LO_HZ = 11_500
+    const val BAND_HI_HZ = 16_500
 
-        /** 12-16 kHz, 200 ms. Most people hear it, as a thin "tsip". The best numbers of the
-         *  lab: 24 of 24 in silence, 21 of 21 another 12 dB down, 22 of 22 under music. */
-        TSIP(12_000, 16_000, 200, 11_500, 16_500, -12, -6),
-        ;
-
-        /** The next tier down the ladder, or null after the last. */
-        fun next(): Tier? = entries.getOrNull(ordinal + 1)
-    }
-
-    /**
-     * The two halves of a tier's sweep, for two speakers in one turn: one speaker plays the
-     * stream's left channel and gets [LOW], the other the right channel and gets [HIGH]
-     * ([ProbeMixer.playPair]). Each half is the tier's sweep over its own half of the band, as
-     * long as the whole and with the same edges; its detector band is the tier's band cut at the
-     * middle. Rig, 2026-12-17 (`session44-evidence-2026-12-15/HALFBAND-results.md`): with TSIP
-     * split at 14 kHz, neither half's filter found the other's probe at the other speaker's
-     * arrival in any run, and two speakers up to about 40 dB apart at the mic were both found.
-     *
-     * A half is 2 kHz wide, so its autocorrelation has a sidelobe of -19.2 dB outside
-     * +-[SIDELOBE_GUARD_MS], 0.8 dB over [MAX_SIDELOBE_DB]; still 9 dB under the detector's
-     * margin, which is what decides an arrival.
-     */
-    enum class Half {
-        LOW,
-        HIGH,
-    }
-
-    /** The sweep's frequencies of [half] of [tier]. */
-    internal fun sweepOf(tier: Tier, half: Half?): Pair<Int, Int> {
-        val mid = (tier.fromHz + tier.toHz) / 2
-        return when (half) {
-            null -> tier.fromHz to tier.toHz
-            Half.LOW -> tier.fromHz to mid
-            Half.HIGH -> mid to tier.toHz
-        }
-    }
-
-    /** The detector's band of [half] of [tier]: the tier's band, cut at the sweep's middle. */
-    internal fun bandOf(tier: Tier, half: Half?): Pair<Int, Int> {
-        val mid = (tier.fromHz + tier.toHz) / 2
-        return when (half) {
-            null -> tier.bandLoHz to tier.bandHiHz
-            Half.LOW -> tier.bandLoHz to mid
-            Half.HIGH -> mid to tier.bandHiHz
-        }
-    }
+    /** The probe's peak level. */
+    const val LEVEL_DBFS = -6
 
     /** No sidelobe of a probe's band-limited autocorrelation may be higher than this outside
      *  +-[SIDELOBE_GUARD_MS]. The lab's usable sounds measured -21 to -40 dB, the two that
@@ -106,7 +46,7 @@ object ProbeSignal {
     const val MAX_SIDELOBE_DB = -20.0
 
     /** Half-width of the main lobe that [MAX_SIDELOBE_DB] does not look at. 1.5 ms is the
-     *  lab's choice; the narrowest sweep (2 kHz wide) has its first null at 0.5 ms. */
+     *  lab's choice; the sweep (4 kHz wide) has its first null at 0.25 ms. */
     const val SIDELOBE_GUARD_MS = 1.5
 
     /** Raised-cosine edges of a sweep, so that it starts and ends without a click. Read from
@@ -125,13 +65,11 @@ object ProbeSignal {
     internal const val MIN_GAP_MS = 350
     internal const val MAX_GAP_MS = 550
 
-    /** The sweep of [tier] at [sampleRate], peak 1.0: what the detector looks for. With
-     *  [half], that half of it ([Half]). */
-    fun measuredLayer(tier: Tier, sampleRate: Int, half: Half? = null): FloatArray {
-        val (fromHz, toHz) = sweepOf(tier, half)
-        val n = tier.lengthMs * sampleRate / 1000
+    /** The sweep at [sampleRate], peak 1.0: what the detector looks for. */
+    fun measuredLayer(sampleRate: Int): FloatArray {
+        val n = LENGTH_MS * sampleRate / 1000
         val edge = SWEEP_EDGE_MS * sampleRate / 1000
-        val slope = (toHz - fromHz) / (tier.lengthMs / 1000.0)
+        val slope = (TO_HZ - FROM_HZ) / (LENGTH_MS / 1000.0)
         return FloatArray(n) { i ->
             val t = i.toDouble() / sampleRate
             val window = when {
@@ -139,19 +77,16 @@ object ProbeSignal {
                 i >= n - edge -> 0.5 * (1 - cos(PI * (n - 1 - i) / edge))
                 else -> 1.0
             }
-            (cos(2 * PI * (fromHz * t + slope * t * t / 2)) * window).toFloat()
+            (cos(2 * PI * (FROM_HZ * t + slope * t * t / 2)) * window).toFloat()
         }
     }
 
-    /** What the server mixes into the stream for one probe: the sweep of [tier] (or [half] of
-     *  it) with its peak at [levelDbfs]. */
-    fun render(tier: Tier, sampleRate: Int, levelDbfs: Int, half: Half? = null): FloatArray {
-        require(levelDbfs in tier.startLevelDbfs..tier.maxLevelDbfs) {
-            "$tier is played at ${tier.startLevelDbfs}..${tier.maxLevelDbfs} dBFS, not $levelDbfs"
-        }
-        require(sampleRate / 2 > tier.bandHiHz) { "$tier does not fit a $sampleRate Hz stream" }
-        val sweep = measuredLayer(tier, sampleRate, half)
-        val gain = 10.0.pow(levelDbfs / 20.0).toFloat()
+    /** What the server mixes into the stream for one probe: the sweep with its peak at
+     *  [LEVEL_DBFS]. */
+    fun render(sampleRate: Int): FloatArray {
+        require(sampleRate / 2 > BAND_HI_HZ) { "the probe does not fit a $sampleRate Hz stream" }
+        val sweep = measuredLayer(sampleRate)
+        val gain = 10.0.pow(LEVEL_DBFS / 20.0).toFloat()
         for (i in sweep.indices) sweep[i] *= gain
         return sweep
     }

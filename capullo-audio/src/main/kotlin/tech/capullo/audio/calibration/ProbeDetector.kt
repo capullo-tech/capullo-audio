@@ -8,8 +8,8 @@ import kotlin.math.tan
 
 /**
  * Finds a probe of [ProbeSignal] in a mic capture: a matched filter against the measured
- * layer, limited to the layer's band, at the capture's full rate (no decimation: the high
- * tiers live above 11.5 kHz), read as an envelope.
+ * layer, limited to the layer's band, at the capture's full rate (no decimation: the probe
+ * lives above 11.5 kHz), read as an envelope.
  *
  * The rule is the one that produced the rig tables of 2026-12-09
  * (`REVIEW-turn-calibration.md`), with the arrival widened from 6 to 10 dB on 2026-12-12; the
@@ -64,12 +64,9 @@ class ProbeDetector(
         val accepted: Boolean,
     )
 
-    private val templates = HashMap<Pair<ProbeSignal.Tier, ProbeSignal.Half?>, Template>()
-
-    /** The template of [tier]'s probe, or of [half] of it ([ProbeSignal.Half]). */
-    fun template(tier: ProbeSignal.Tier, half: ProbeSignal.Half? = null): Template = templates.getOrPut(tier to half) {
-        val (loHz, hiHz) = ProbeSignal.bandOf(tier, half)
-        Template(ProbeSignal.measuredLayer(tier, sampleRate, half), loHz, hiHz)
+    /** The template of the probe. */
+    val template: Template by lazy {
+        Template(ProbeSignal.measuredLayer(sampleRate), ProbeSignal.BAND_LO_HZ, ProbeSignal.BAND_HI_HZ)
     }
 
     /**
