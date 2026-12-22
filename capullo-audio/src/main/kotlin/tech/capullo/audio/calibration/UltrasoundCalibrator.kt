@@ -463,6 +463,12 @@ class UltrasoundCalibrator(
                         run.probes.isEmpty() ->
                             "no probe entered the stream: the broadcast is not running; nothing written"
 
+                        micSilenced(run) ->
+                            "${reference.name}'s microphone gave nothing but silence: Android keeps the " +
+                                "microphone from an app that is off screen there, unless its service took " +
+                                "it while on screen. Open the app on ${reference.name} and run again; " +
+                                "nothing written"
+
                         else ->
                             "no probe of ${reference.name}, the reference, was found (${first.lags.size} " +
                                 "arrival(s)): this phone's speaker or its microphone passes nothing above " +
@@ -578,6 +584,15 @@ class UltrasoundCalibrator(
             }
         }
         return Measured(outcome, referenceLag, lags)
+    }
+
+    /** True when the last [SILENCE_CHECK_MS] of the capture are exact zeros. A microphone that
+     *  works hears the room, so these come only from Android withholding it: QuantumCast's
+     *  service on the razr off screen (rig, 2026-12-22, `silenced:true`, mic -240 dBFS). */
+    private fun micSilenced(run: Run): Boolean {
+        val until = run.capture.available()
+        val from = until - run.ms(SILENCE_CHECK_MS)
+        return from >= 0 && run.capture.read(from, until).all { it == 0f }
     }
 
     /** Says how the run ended, with the level report at the end of the summary. */
@@ -1317,6 +1332,9 @@ class UltrasoundCalibrator(
         private const val LATENCY_SETTLE_MS = 3_000L
         private const val READBACK_MS = 600L
         private const val POLL_MS = 100L
+
+        /** How much of the capture [micSilenced] reads, back from its end. */
+        private const val SILENCE_CHECK_MS = 1_000
 
         /** A speaker's chirp below this over the room's own energy is "not heard here": wave 3's
          *  rule for a measurable reading (`est4.py`, `MIN_SNR`). */

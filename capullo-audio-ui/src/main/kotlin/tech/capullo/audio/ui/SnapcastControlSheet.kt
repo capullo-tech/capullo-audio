@@ -86,10 +86,10 @@ fun SnapcastControlSheet(
     // clears its persisted spatial role); long press resets EVERY connected client.
     onResetSelf: () -> Unit = {},
     onResetAll: () -> Unit = {},
-    // Mic sync calibration (null hides the button). Records the room, cross-correlates against the
-    // PCM being played, and trims each client's latency automatically. NOT broadcaster-only: a
-    // client can run it too, and measuring from where someone actually listens is the point of
-    // doing so. Pass null when this device cannot obtain reference PCM.
+    // The calibrate (mic) button; null hides it. On the broadcaster it runs the ultrasound run.
+    // On a client the app passes it only while the broadcaster takes requests
+    // ([tech.capullo.audio.calibration.CalibrationAsker]), and the press asks the broadcaster,
+    // which runs it with its own microphone.
     onCalibrateSync: (() -> Unit)? = null,
     calibrationRunning: Boolean = false,
     // Long press on the calibrate button: "Start fresh" after a confirmation ([StartFreshDialog]).
@@ -195,16 +195,9 @@ fun SnapcastControlSheet(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // RESET is broadcaster-only; CALIBRATION is not. They used to share this block, which
-            // is what hid the mic button from clients — an accident of layout, not a decision.
-            //
-            // A client can calibrate as soon as it can obtain reference PCM (it starts a silent
-            // second snapclient for that), and it is usually the BETTER place to run from: the
-            // calibration balances the room at the microphone, so measuring from a device sitting
-            // where someone listens beats measuring from wherever the server phone was left.
-            //
-            // Visibility is therefore the caller's answer to "can this device calibrate?", passed
-            // as a non-null [onCalibrateSync], and no longer tied to being the broadcaster.
+            // RESET is broadcaster-only; CALIBRATION is not: a client's button asks the
+            // broadcaster for the run. Visibility is the caller's answer to "can this device
+            // calibrate, or ask for it?", passed as a non-null [onCalibrateSync].
             if (isBroadcaster || onCalibrateSync != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isBroadcaster) {
