@@ -30,6 +30,7 @@ internal class DeviceStateReporter(
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var started = false
     private var last: String? = null
+    private var calibrate: String? = null
 
     private val volume = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -46,6 +47,14 @@ internal class DeviceStateReporter(
     /** The state as it is now, as JSON; what [start] compares the next one against. */
     @Synchronized
     fun read(): String = current().also { last = it }
+
+    /** Puts [requestId] in the state as [DeviceState.calibrate], or takes it out with null. Sent
+     *  at once while started; before that, [read] carries it. */
+    @Synchronized
+    fun ask(requestId: String?) {
+        calibrate = requestId
+        changed()
+    }
 
     /** From here on every other state goes to [report], until [stop]. */
     @Synchronized
@@ -80,7 +89,7 @@ internal class DeviceStateReporter(
         volumeIndex = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
         maxIndex = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
         route = audioManager.outputRoute(),
-    ).toJson().toString()
+    ).copy(calibrate = calibrate).toJson().toString()
 
     @Synchronized
     private fun changed() {

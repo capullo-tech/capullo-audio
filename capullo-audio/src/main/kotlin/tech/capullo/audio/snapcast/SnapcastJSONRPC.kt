@@ -273,6 +273,9 @@ data class StreamMetadata(
      * [tech.capullo.audio.calibration.OsVolumeBoost].
      */
     @SerialName("calBoost") val calBoost: String? = null,
+    /** A broadcaster that takes calibration requests from its clients: its answers and its run,
+     *  [tech.capullo.audio.calibration.CalibrationOffer] as JSON. Absent: it takes none. */
+    @SerialName(tech.capullo.audio.calibration.CalibrationOffer.METADATA_KEY) val calibration: String? = null,
 )
 
 fun StreamMetadata.firstArtist(): String = when (val a = artist) {

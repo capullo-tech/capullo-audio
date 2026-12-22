@@ -75,6 +75,8 @@ class UltrasoundCalibratorTest {
         /** A mute is heard within 0.3 s, an unmute after 0.3 to 1.5 s (rig, 2026-12-09). */
         private val muteMs: Int = 250,
         private val unmuteMs: Int = 900,
+        /** Android withholds the microphone: every sample is 0. */
+        private val silenced: Boolean = false,
         seconds: Int = 200,
     ) : CaptureStream,
         CalibrationControl {
@@ -166,7 +168,7 @@ class UltrasoundCalibratorTest {
                         val gain = if (speaker.raised) speaker.boostedGain!! else speaker.gain
                         if (speaker.audible && from >= 0) value += gain * stream[from]
                     }
-                    capture[i] = value
+                    capture[i] = if (silenced) 0f else value
                 }
                 rendered += n
             }
@@ -257,8 +259,9 @@ class UltrasoundCalibratorTest {
         muteMs: Int = 250,
         unmuteMs: Int = 900,
         raiseVolumes: Boolean = true,
+        silenced: Boolean = false,
     ) {
-        val room = Room(scope.testScheduler, speakers.toList(), jumps, micDiesAtMs, muteMs, unmuteMs)
+        val room = Room(scope.testScheduler, speakers.toList(), jumps, micDiesAtMs, muteMs, unmuteMs, silenced)
         val journal = Journal()
         val memory = Memory()
         val log = ArrayList<String>()
@@ -529,6 +532,17 @@ class UltrasoundCalibratorTest {
         assertTrue(memory.known.isEmpty())
         assertRoomAsBefore()
         assertNull(scope.mixerPlaysAfter(room))
+    }
+
+    @Test
+    fun `a microphone that Android withholds is named as such, with nothing written`() = runTest(timeout = 5.minutes) {
+        val scene = Scene(this, box, Speaker("late", lagMs = 1260.0), silenced = true)
+        assertEquals(Outcome.FAILED, scene.run())
+
+        val reason = (scene.calibrator.state.value as SyncCalibrator.State.Failed).reason
+        assertTrue(reason, reason.startsWith("box's microphone gave nothing but silence") && reason.endsWith("nothing written"))
+        assertTrue(scene.room.latencyCalls.isEmpty())
+        scene.assertRoomAsBefore()
     }
 
     @Test

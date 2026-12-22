@@ -169,8 +169,12 @@ class CalibrationHost(
      * The guards fail LOUDLY on purpose. They run before the calibrator exists, so a silent return
      * produces a run with no log output at all — indistinguishable from a lost intent, and it has
      * cost real debugging time on the rig.
+     *
+     * [askedBy]: the phone whose request this run answers ([CalibrationOffer]). Once the guards
+     * pass, [state] says so at once, before the run's own first step: so [state] read right after
+     * a call that was not ignored (a run or start fresh in progress) is this run's or its refusal.
      */
-    fun start(scope: CoroutineScope, probes: ProbeMixer? = null) {
+    fun start(scope: CoroutineScope, probes: ProbeMixer? = null, askedBy: String? = null) {
         if (isRunning) {
             runLog.w(TAG, "calibrate ignored: a run is already in progress")
             return
@@ -244,8 +248,14 @@ class CalibrationHost(
             calibrate = { music.calibrate(ordered) }
         }
         stopReason = null
+        if (askedBy != null) {
+            runLog.i(TAG, "calibrate asked by $askedBy")
+            _state.value = SyncCalibrator.State.Running("asked by $askedBy")
+        }
         job = scope.launch {
-            val mirror = launch { runState.collect { _state.value = it } }
+            // A new calibrator starts Idle, which is not a step of the run: "asked by" stays
+            // until the first one.
+            val mirror = launch { runState.collect { if (it != SyncCalibrator.State.Idle) _state.value = it } }
             val trackLog = nowPlaying?.let { now ->
                 launch {
                     var last = ""

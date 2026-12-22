@@ -30,6 +30,14 @@ class DeviceStateTest {
     }
 
     @Test
+    fun `a calibration request rides along and goes again, and an empty one is none`() {
+        val asking = DeviceState.of(8, 15, OutputRoute.BUILTIN).copy(calibrate = "a1b2c3d4")
+        assertEquals("""{"outputVolume":53,"output":{"type":"speaker"},"calibrate":"a1b2c3d4"}""", asking.toJson().toString())
+        assertEquals(asking, DeviceState.from(asking.toJson()))
+        assertNull(DeviceState.from(asking.copy(calibrate = "").toJson()).calibrate)
+    }
+
+    @Test
     fun `a device list names the output, and says nothing where there is nothing to say`() {
         assertEquals("Guer", DeviceState.of(5, 15, guer).outputLabel)
         assertEquals("Bluetooth", DeviceState(outputType = DeviceState.BLUETOOTH).outputLabel)

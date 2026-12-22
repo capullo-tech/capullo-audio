@@ -80,6 +80,11 @@ class Snapclient(private val context: Context) {
     val isRunning: Boolean
         get() = nativeClient?.isRunning == true
 
+    /** Asks the server's broadcaster for an ultrasound run under [requestId], through this
+     *  client's state ([DeviceState.calibrate]); null takes the request back. Safe to call
+     *  before or after [start]. See [tech.capullo.audio.calibration.CalibrationAsker]. */
+    fun askCalibration(requestId: String?) = deviceState.ask(requestId)
+
     /** Switch live audio routing (`"stereo"`, `"left"`, `"right"`) without restarting playback. */
     fun setChannel(channel: String) {
         val mode = channelModeOf(channel)

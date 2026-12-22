@@ -25,6 +25,9 @@ data class DeviceState(
     val outputType: String? = null,
     /** The Bluetooth device's name as the phone has it; empty for every other output. */
     val outputName: String = "",
+    /** An ultrasound run this phone asks the broadcaster for: the request's id, until the
+     *  broadcaster answers it ([tech.capullo.audio.calibration.CalibrationAsker]). */
+    val calibrate: String? = null,
 ) {
     /** What a device list says about the output: the Bluetooth device's name, "speaker" for
      *  the phone's own, "wired"; null when there is nothing to say. Mirrored in the web
@@ -45,6 +48,7 @@ data class DeviceState(
                 if (outputName.isNotEmpty()) put(KEY_NAME, outputName)
             }
         }
+        calibrate?.let { put(KEY_CALIBRATE, it) }
     }
 
     companion object {
@@ -57,6 +61,7 @@ data class DeviceState(
         private const val KEY_OUTPUT = "output"
         private const val KEY_TYPE = "type"
         private const val KEY_NAME = "name"
+        private const val KEY_CALIBRATE = "calibrate"
 
         /**
          * This phone's state: the media volume at step [volumeIndex] of [maxIndex], playing
@@ -81,11 +86,12 @@ data class DeviceState(
          */
         fun from(state: JsonObject?): DeviceState {
             val output = state?.get(KEY_OUTPUT) as? JsonObject
-            fun text(key: String) = (output?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+            fun text(obj: JsonObject?, key: String) = (obj?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
             return DeviceState(
                 outputVolume = (state?.get(KEY_VOLUME) as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull,
-                outputType = text(KEY_TYPE),
-                outputName = text(KEY_NAME).orEmpty(),
+                outputType = text(output, KEY_TYPE),
+                outputName = text(output, KEY_NAME).orEmpty(),
+                calibrate = text(state, KEY_CALIBRATE)?.takeIf { it.isNotEmpty() },
             )
         }
     }
