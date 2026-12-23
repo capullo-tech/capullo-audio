@@ -21,8 +21,8 @@ import java.util.UUID
 /**
  * In-process Snapcast audio client backed by `lib-snapcast-android`'s JNI [SnapcastClient].
  *
- * Replaces the former `libsnapclient.so` subprocess, stdout parsing, `@snapclient_channel` abstract
- * socket, and `ReferenceTapProcess`:
+ * Replaces the former `libsnapclient.so` subprocess, stdout parsing and `@snapclient_channel`
+ * abstract socket:
  * - Connection state & 1 Hz sync stats arrive directly via structured JNI callbacks.
  * - Stereo / Left / Right channel routing switches live via [setChannel] without restarting audio.
  * - While it runs it tells the server this phone's media volume and output ([DeviceState]), so
