@@ -1,7 +1,5 @@
 package tech.capullo.audio.snapcast
 
-import tech.capullo.audio.calibration.SyncCalibrator
-
 /**
  * True when somebody else listens to the broadcast: a client that is not this phone's own is
  * connected and not muted, in a group that is not muted.
@@ -20,7 +18,7 @@ fun List<Group>.othersListening(localId: String): Boolean = any { group ->
     !group.muted && group.clients.any { client ->
         client.connected &&
             !client.config.volume.muted &&
-            !client.id.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) &&
+            !client.id.startsWith(REFERENCE_TAP_PREFIX) &&
             !client.isLocal(localId)
     }
 }

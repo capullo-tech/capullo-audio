@@ -1211,11 +1211,11 @@ function onNotif(m) {
   }
 }
 
-// A client-side mic calibration runs a second, SILENT snapclient to get its reference PCM. For the
-// length of that run it is a genuinely connected client that plays to nobody, and it would show up
-// here as a phantom card and inflate every listener count. The Android apps drop it where their
-// status arrives (withoutReferenceTaps); this is the same rule for the web player, which talks to
-// snapserver over its own socket and never sees those models.
+// An app build from before 2026-12-04 that calibrates from a listening phone runs a second, SILENT
+// snapclient. For the length of that run it is a genuinely connected client that plays to nobody,
+// and it would show up here as a phantom card and inflate every listener count. The Android apps
+// drop it where their status arrives (withoutReferenceTaps); this is the same rule for the web
+// player, which talks to snapserver over its own socket and never sees those models.
 const TAP_PREFIX = 'qctap-';
 
 function applyServer(srv) {

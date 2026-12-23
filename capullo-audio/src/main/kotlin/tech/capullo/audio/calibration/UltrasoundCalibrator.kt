@@ -6,9 +6,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
-import tech.capullo.audio.calibration.SyncCalibrator.CalClient
-import tech.capullo.audio.calibration.SyncCalibrator.State
 import tech.capullo.audio.snapcast.DeviceState
+import tech.capullo.audio.snapcast.REFERENCE_TAP_PREFIX
 import java.util.Locale
 import java.util.TreeMap
 import kotlin.math.abs
@@ -169,7 +168,7 @@ class UltrasoundCalibrator(
         data class Failed(val reason: String, val unsteady: Boolean = false) : Verdict()
     }
 
-    private val _state = MutableStateFlow<State>(State.Idle)
+    private val _state = MutableStateFlow<CalibrationState>(CalibrationState.Idle)
     val state = _state.asStateFlow()
 
     private val _verdicts = LinkedHashMap<String, Verdict>()
@@ -280,7 +279,7 @@ class UltrasoundCalibrator(
      * volume is 0 gets no turn. On every way out, the mutes and the phones' volumes are as before.
      */
     suspend fun calibrate(connectedClients: List<CalClient>): Outcome {
-        val present = connectedClients.filterNot { it.id.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
+        val present = connectedClients.filterNot { it.id.startsWith(REFERENCE_TAP_PREFIX) }
         val reference = present.firstOrNull() ?: return refuse("no connected client")
         if (reference.muted) {
             return refuse(
@@ -359,8 +358,8 @@ class UltrasoundCalibrator(
             withContext(NonCancellable) {
                 release(run)
                 if (cancelled) {
-                    // As [SyncCalibrator]'s cancelled run: a write that has to wait is where a
-                    // cancelled coroutine stops, so every client is written back blindly.
+                    // A write that has to wait is where a cancelled coroutine stops, so every
+                    // client is written back blindly.
                     runLog.w(TAG, "run cancelled: ${clients.size + silent.size} client(s) go back to their pre-run state")
                     clients.forEach {
                         control.sendSetLatency(it.id, it.latencyMs)
@@ -382,7 +381,7 @@ class UltrasoundCalibrator(
     /** Asks every phone of the run for the ceiling, unless the switch is off. */
     private suspend fun raise(run: Run) {
         val publish = publishOsBoost?.takeIf { raiseVolumes } ?: return
-        val phones = run.clients.filterNot { it.id.startsWith(SyncCalibrator.WEB_CLIENT_PREFIX) }
+        val phones = run.clients.filterNot { it.id.startsWith(WEB_CLIENT_PREFIX) }
             .associate { it.id to boostCeilingPercent }
         if (phones.isEmpty()) return
         progress("every phone's volume goes up to $boostCeilingPercent % for the run (a phone at 0 stays at 0)")
@@ -602,17 +601,17 @@ class UltrasoundCalibrator(
         when (outcome) {
             Outcome.CALIBRATED -> {
                 runLog.i(TAG, "done: $summary")
-                _state.value = State.Done(summary, levels)
+                _state.value = CalibrationState.Done(summary, levels)
             }
 
             Outcome.PARTLY -> {
                 runLog.i(TAG, "partly: $summary")
-                _state.value = State.Partly(summary, levels)
+                _state.value = CalibrationState.Partly(summary, levels)
             }
 
             Outcome.FAILED -> {
                 runLog.i(TAG, "failed: $summary")
-                _state.value = State.Failed(summary, levels)
+                _state.value = CalibrationState.Failed(summary, levels)
             }
         }
         return outcome
@@ -1218,12 +1217,12 @@ class UltrasoundCalibrator(
 
     private fun progress(message: String) {
         runLog.i(TAG, message)
-        _state.value = State.Running(message)
+        _state.value = CalibrationState.Running(message)
     }
 
     private fun fail(reason: String) {
         runLog.w(TAG, "failed: $reason")
-        _state.value = State.Failed(reason)
+        _state.value = CalibrationState.Failed(reason)
     }
 
     private fun refuse(reason: String): Outcome {

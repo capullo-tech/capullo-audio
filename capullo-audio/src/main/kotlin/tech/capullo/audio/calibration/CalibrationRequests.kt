@@ -28,7 +28,7 @@ import java.util.UUID
  * requests, and its clients offer no button.
  */
 data class CalibrationOffer(
-    val state: SyncCalibrator.State,
+    val state: CalibrationState,
     val request: String? = null,
     val refused: String? = null,
 ) {
@@ -58,44 +58,44 @@ data class CalibrationOffer(
             fun text(key: String) = (json[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             val words = text(KEY_TEXT).orEmpty()
             val state = when (text(KEY_STATE)) {
-                "running" -> SyncCalibrator.State.Running(words)
-                "done" -> SyncCalibrator.State.Done(words)
-                "partly" -> SyncCalibrator.State.Partly(words)
-                "failed" -> SyncCalibrator.State.Failed(words)
-                "idle" -> SyncCalibrator.State.Idle
+                "running" -> CalibrationState.Running(words)
+                "done" -> CalibrationState.Done(words)
+                "partly" -> CalibrationState.Partly(words)
+                "failed" -> CalibrationState.Failed(words)
+                "idle" -> CalibrationState.Idle
                 else -> return null
             }
             return CalibrationOffer(state, text(KEY_REQUEST), text(KEY_REFUSED))
         }
 
         /**
-         * [states] for the metadata: a [SyncCalibrator.State.Running] at most once every [paceMs],
+         * [states] for the metadata: a [CalibrationState.Running] at most once every [paceMs],
          * the latest one when it is due; every other state at once.
          */
-        fun paced(states: Flow<SyncCalibrator.State>, paceMs: Long = PACE_MS): Flow<SyncCalibrator.State> = channelFlow {
+        fun paced(states: Flow<CalibrationState>, paceMs: Long = PACE_MS): Flow<CalibrationState> = channelFlow {
             var gate: Job? = null
             states.collectLatest { state ->
-                if (state is SyncCalibrator.State.Running) gate?.join()
+                if (state is CalibrationState.Running) gate?.join()
                 send(state)
                 gate?.cancel()
                 gate = launch { delay(paceMs) }
             }
         }
 
-        private fun kindOf(state: SyncCalibrator.State) = when (state) {
-            SyncCalibrator.State.Idle -> "idle"
-            is SyncCalibrator.State.Running -> "running"
-            is SyncCalibrator.State.Done -> "done"
-            is SyncCalibrator.State.Partly -> "partly"
-            is SyncCalibrator.State.Failed -> "failed"
+        private fun kindOf(state: CalibrationState) = when (state) {
+            CalibrationState.Idle -> "idle"
+            is CalibrationState.Running -> "running"
+            is CalibrationState.Done -> "done"
+            is CalibrationState.Partly -> "partly"
+            is CalibrationState.Failed -> "failed"
         }
 
-        private fun textOf(state: SyncCalibrator.State) = when (state) {
-            SyncCalibrator.State.Idle -> null
-            is SyncCalibrator.State.Running -> state.message
-            is SyncCalibrator.State.Done -> state.summary
-            is SyncCalibrator.State.Partly -> state.summary
-            is SyncCalibrator.State.Failed -> state.reason
+        private fun textOf(state: CalibrationState) = when (state) {
+            CalibrationState.Idle -> null
+            is CalibrationState.Running -> state.message
+            is CalibrationState.Done -> state.summary
+            is CalibrationState.Partly -> state.summary
+            is CalibrationState.Failed -> state.reason
         }
     }
 }
@@ -115,10 +115,10 @@ class CalibrationAsker(
     private val send: (requestId: String?) -> Unit,
     private val newId: () -> String = { UUID.randomUUID().toString().substring(0, 8) },
 ) {
-    private val _state = MutableStateFlow<SyncCalibrator.State?>(null)
+    private val _state = MutableStateFlow<CalibrationState?>(null)
 
     /** Null while the broadcaster takes no requests: then there is no button. */
-    val state: StateFlow<SyncCalibrator.State?> = _state.asStateFlow()
+    val state: StateFlow<CalibrationState?> = _state.asStateFlow()
 
     private var offer: CalibrationOffer? = null
     private var pending: String? = null
@@ -127,8 +127,8 @@ class CalibrationAsker(
 
     /** This phone's word, shown instead of the broadcaster's state: while a request waits, and
      *  after a refusal or no answer until the broadcaster's state moves on from [heldAgainst]. */
-    private var note: SyncCalibrator.State? = null
-    private var heldAgainst: SyncCalibrator.State? = null
+    private var note: CalibrationState? = null
+    private var heldAgainst: CalibrationState? = null
 
     /** The broadcaster's latest offer; null when it has none, or this phone listens to none. */
     @Synchronized
@@ -142,7 +142,7 @@ class CalibrationAsker(
         }
         if (pending != null && next.request == pending) {
             takeBack()
-            note = next.refused?.let { SyncCalibrator.State.Failed("$broadcaster did not run it: $it") }
+            note = next.refused?.let { CalibrationState.Failed("$broadcaster did not run it: $it") }
             heldAgainst = next.state
         } else if (pending == null && note != null && next.state != heldAgainst) {
             note = null
@@ -155,19 +155,19 @@ class CalibrationAsker(
     @Synchronized
     fun ask(broadcasterName: String): Boolean {
         val current = offer ?: return false
-        if (pending != null || current.state is SyncCalibrator.State.Running) return false
+        if (pending != null || current.state is CalibrationState.Running) return false
         val id = newId()
         pending = id
         broadcaster = broadcasterName
         send(id)
-        note = SyncCalibrator.State.Running("asked $broadcasterName for a calibration")
+        note = CalibrationState.Running("asked $broadcasterName for a calibration")
         _state.value = note
         timeout = scope.launch {
             delay(ANSWER_TIMEOUT_MS)
             synchronized(this@CalibrationAsker) {
                 if (pending != id) return@launch
                 takeBack()
-                note = SyncCalibrator.State.Failed("$broadcasterName did not answer")
+                note = CalibrationState.Failed("$broadcasterName did not answer")
                 heldAgainst = offer?.state
                 _state.value = note
             }

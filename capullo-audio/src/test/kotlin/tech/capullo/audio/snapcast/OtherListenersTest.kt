@@ -3,7 +3,6 @@ package tech.capullo.audio.snapcast
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import tech.capullo.audio.calibration.SyncCalibrator
 
 class OtherListenersTest {
 
@@ -60,7 +59,7 @@ class OtherListenersTest {
 
     @Test
     fun `a calibration's reference tap does not listen`() {
-        val tap = testClient(SyncCalibrator.REFERENCE_TAP_PREFIX + "x")
+        val tap = testClient(REFERENCE_TAP_PREFIX + "x")
         assertFalse(listOf(testGroup(testClient(me)), testGroup(tap)).othersListening(me))
     }
 

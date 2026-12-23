@@ -13,7 +13,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import tech.capullo.audio.calibration.SyncCalibrator.CalClient
 import tech.capullo.audio.calibration.UltrasoundCalibrator.Outcome
 import tech.capullo.audio.calibration.UltrasoundCalibrator.Verdict
 import tech.capullo.audio.snapcast.DeviceState
@@ -326,7 +325,7 @@ class UltrasoundCalibratorTest {
         assertEquals(0.0, late.residualMs, 1.5)
         assertEquals(late.latencyMs, room.speaker("late").latencyMs)
         assertEquals(listOf("late" to late.latencyMs), room.latencyCalls)
-        assertTrue(calibrator.state.value is SyncCalibrator.State.Done)
+        assertTrue(calibrator.state.value is CalibrationState.Done)
         assertRoomAsBefore("late")
         assertEquals(1, journal.saved)
 
@@ -382,7 +381,7 @@ class UltrasoundCalibratorTest {
         // One turn, and no second look.
         assertEquals(log.toString(), 1, log.count { "neo: listening" in it })
         assertTrue(room.latencyCalls.isEmpty())
-        assertTrue((calibrator.state.value as SyncCalibrator.State.Done).summary.startsWith("neo: checked, aligned ("))
+        assertTrue((calibrator.state.value as CalibrationState.Done).summary.startsWith("neo: checked, aligned ("))
         assertEquals(3.0, memory.known.getValue("neo").offsetMs, 1.0)
     }
 
@@ -416,7 +415,7 @@ class UltrasoundCalibratorTest {
         assertEquals(10.0, edge.offsetMs, 1.0)
         assertEquals(15.0, (verdict("far") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertEquals(15.0, (verdict("hand") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
-        val summary = (calibrator.state.value as SyncCalibrator.State.Done).summary
+        val summary = (calibrator.state.value as CalibrationState.Done).summary
         assertTrue(summary, "edge: checked, aligned (" in summary && "), left alone" in summary)
         // Only the new speaker gets a second look; the known one beyond 12 ms is written and verified.
         assertTrue(log.any { "hand: " in it && "second look" in it })
@@ -453,7 +452,7 @@ class UltrasoundCalibratorTest {
         assertEquals(60.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertEquals(Verdict.NotFound, verdict("gone"))
         assertEquals(25, room.speaker("gone").latencyMs)
-        val summary = (calibrator.state.value as SyncCalibrator.State.Partly).summary
+        val summary = (calibrator.state.value as CalibrationState.Partly).summary
         assertTrue(summary, "near: aligned (" in summary && "at latency 0, was 30 ms" in summary)
         assertTrue(summary, "late: latency 40 -> " in summary)
         assertEquals(
@@ -476,7 +475,7 @@ class UltrasoundCalibratorTest {
         assertTrue(htc.toString(), htc.unsteady)
         assertEquals(-40.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertNull(memory.known["htc"])
-        val partly = (calibrator.state.value as SyncCalibrator.State.Partly).summary
+        val partly = (calibrator.state.value as CalibrationState.Partly).summary
         assertTrue(partly, "htc: it moves by itself" in partly && "its latency is 0 ms as before" in partly)
         assertTrue(partly, "late: latency 0 -> " in partly)
         assertRoomAsBefore("late")
@@ -525,7 +524,7 @@ class UltrasoundCalibratorTest {
     fun `a reference that is not heard ends the run with nothing written`() = scene(Speaker("box", lagMs = 1200.0, gain = 0f), Speaker("late", lagMs = 1260.0)) { scope ->
         assertEquals(Outcome.FAILED, run())
 
-        val reason = (calibrator.state.value as SyncCalibrator.State.Failed).reason
+        val reason = (calibrator.state.value as CalibrationState.Failed).reason
         assertTrue(reason, reason.startsWith("no probe of box, the reference, was found") && reason.endsWith("nothing written"))
         assertTrue(calibrator.verdicts.isEmpty())
         assertTrue(room.latencyCalls.isEmpty())
@@ -539,7 +538,7 @@ class UltrasoundCalibratorTest {
         val scene = Scene(this, box, Speaker("late", lagMs = 1260.0), silenced = true)
         assertEquals(Outcome.FAILED, scene.run())
 
-        val reason = (scene.calibrator.state.value as SyncCalibrator.State.Failed).reason
+        val reason = (scene.calibrator.state.value as CalibrationState.Failed).reason
         assertTrue(reason, reason.startsWith("box's microphone gave nothing but silence") && reason.endsWith("nothing written"))
         assertTrue(scene.room.latencyCalls.isEmpty())
         scene.assertRoomAsBefore()
@@ -582,7 +581,7 @@ class UltrasoundCalibratorTest {
         val scene = Scene(this, box, Speaker("late", lagMs = 1260.0), jumps = mapOf(9_000 to 40, 22_000 to 40))
         assertEquals(Outcome.FAILED, scene.run())
 
-        val failed = scene.calibrator.state.value as SyncCalibrator.State.Failed
+        val failed = scene.calibrator.state.value as CalibrationState.Failed
         assertTrue(failed.reason, "timeline moved in both rounds" in failed.reason)
         assertTrue(scene.room.latencyCalls.isEmpty())
         scene.assertRoomAsBefore()
@@ -600,7 +599,7 @@ class UltrasoundCalibratorTest {
         assertTrue("the volumes must be raised", room.speaker("late").raised)
         job.cancelAndJoin()
 
-        val failed = calibrator.state.value as SyncCalibrator.State.Failed
+        val failed = calibrator.state.value as CalibrationState.Failed
         assertTrue(failed.reason, failed.reason.startsWith("stopped"))
         assertRoomAsBefore()
     }
@@ -635,7 +634,7 @@ class UltrasoundCalibratorTest {
 
         assertNull(verdict("off"))
         assertTrue(room.volumeCalls.none { it.first == "off" })
-        assertTrue((calibrator.state.value as SyncCalibrator.State.Done).summary.contains("; skipped (muted): off; levels here"))
+        assertTrue((calibrator.state.value as CalibrationState.Done).summary.contains("; skipped (muted): off; levels here"))
         assertRoomAsBefore("late")
     }
 
@@ -659,7 +658,7 @@ class UltrasoundCalibratorTest {
         assertTrue(room.latencyCalls.none { it.first == "zero" })
         assertTrue(room.boosts.none { "zero" in it })
         assertEquals(kept, memory.known["zero"])
-        val summary = (calibrator.state.value as SyncCalibrator.State.Partly).summary
+        val summary = (calibrator.state.value as CalibrationState.Partly).summary
         assertTrue(summary, summary.contains("zero: skipped: its media volume is 0"))
         assertFalse(summary, "zero " in summary.substringAfter("levels here"))
         assertRoomAsBefore("late")
@@ -672,14 +671,14 @@ class UltrasoundCalibratorTest {
         assertFalse(targets.room.opened)
         assertTrue(targets.room.volumeCalls.isEmpty())
         assertNull(targets.journal.last)
-        val noTarget = (targets.calibrator.state.value as SyncCalibrator.State.Failed).reason
+        val noTarget = (targets.calibrator.state.value as CalibrationState.Failed).reason
         assertTrue(noTarget, "the media volume of zero is 0" in noTarget && noTarget.endsWith("skipped (muted): off"))
 
         val reference = Scene(this, Speaker("box", lagMs = 1200.0, reportsVolume = 0), Speaker("late", lagMs = 1260.0))
         assertEquals(Outcome.FAILED, reference.run())
         assertFalse(reference.room.opened)
         assertTrue(reference.room.volumeCalls.isEmpty())
-        val noReference = (reference.calibrator.state.value as SyncCalibrator.State.Failed).reason
+        val noReference = (reference.calibrator.state.value as CalibrationState.Failed).reason
         assertTrue(noReference, "the media volume of box, the reference speaker, is 0" in noReference)
     }
 
@@ -699,7 +698,7 @@ class UltrasoundCalibratorTest {
         assertEquals(guer.latencyMs, room.speaker("guer").latencyMs)
         // A check of two probes cannot tell its middle: no record, the next run measures it in full.
         assertNull(memory.known["guer"])
-        val done = (calibrator.state.value as SyncCalibrator.State.Done).summary
+        val done = (calibrator.state.value as CalibrationState.Done).summary
         assertTrue(done, "guer: latency 0 -> ${guer.latencyMs} ms" in done && "it moves by itself, " in done)
         assertEquals(60.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertNull((verdict("late") as Verdict.Corrected).swingMs)
@@ -735,7 +734,7 @@ class UltrasoundCalibratorTest {
         assertEquals(30.0, guer.spreadMs, 1.5)
         assertTrue(room.latencyCalls.none { it.first == "guer" })
         assertNull(memory.known["guer"])
-        val partly = (calibrator.state.value as SyncCalibrator.State.Partly).summary
+        val partly = (calibrator.state.value as CalibrationState.Partly).summary
         assertTrue(partly, "guer: unstable, it moves by itself" in partly)
         assertEquals(60.0, (verdict("late") as Verdict.Corrected).latencyMs.toDouble(), 1.0)
         assertRoomAsBefore("late")
@@ -746,7 +745,7 @@ class UltrasoundCalibratorTest {
         box,
         Speaker("quiet", lagMs = 1240.0, gain = 0f, boostedGain = 0.05f),
         Speaker("zero", lagMs = 1260.0, gain = 0f),
-        Speaker("${SyncCalibrator.WEB_CLIENT_PREFIX}page", lagMs = 1205.0),
+        Speaker("${WEB_CLIENT_PREFIX}page", lagMs = 1205.0),
     ) {
         assertEquals(Outcome.PARTLY, run())
 
@@ -831,7 +830,7 @@ class UltrasoundCalibratorTest {
     ) {
         assertEquals(Outcome.PARTLY, run())
 
-        val state = calibrator.state.value as SyncCalibrator.State.Partly
+        val state = calibrator.state.value as CalibrationState.Partly
         val report = state.levelReport!!
         assertEquals("box", report.anchorId)
         assertEquals(listOf("box", "loud", "soft", "mute"), report.speakers.keys.toList())
@@ -854,7 +853,7 @@ class UltrasoundCalibratorTest {
     ) {
         assertEquals(Outcome.CALIBRATED, run())
 
-        val state = calibrator.state.value as SyncCalibrator.State.Done
+        val state = calibrator.state.value as CalibrationState.Done
         val report = state.levelReport!!
         assertEquals("loud", report.anchorId)
         assertTrue(report.speakers.getValue("box").nextToMic)

@@ -10,13 +10,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import tech.capullo.audio.calibration.ReferencePcmRing
 import tech.capullo.lib_snapcast_android.ChannelMode
 import tech.capullo.lib_snapcast_android.ClientConfig
 import tech.capullo.lib_snapcast_android.ClientState
 import tech.capullo.lib_snapcast_android.SnapcastClient
 import tech.capullo.lib_snapcast_android.SnapcastClientListener
-import tech.capullo.lib_snapcast_android.SnapcastPcmTapListener
 import tech.capullo.lib_snapcast_android.SyncStats
 import java.util.UUID
 
@@ -27,8 +25,6 @@ import java.util.UUID
  * socket, and `ReferenceTapProcess`:
  * - Connection state & 1 Hz sync stats arrive directly via structured JNI callbacks.
  * - Stereo / Left / Right channel routing switches live via [setChannel] without restarting audio.
- * - Pre-volume decoded PCM can be tapped dynamically via [setPcmTap] for room-mic calibration
- *   without spawning a second client or registering a phantom device on the server.
  * - While it runs it tells the server this phone's media volume and output ([DeviceState]), so
  *   that the broadcaster knows a phone whose volume is at 0.
  */
@@ -73,8 +69,6 @@ class Snapclient(private val context: Context) {
 
     @Volatile private var nativeClient: SnapcastClient? = null
 
-    @Volatile private var pcmTapRing: ReferencePcmRing? = null
-
     private val deviceState = DeviceStateReporter(context) { state -> nativeClient?.setClientState(state) }
 
     val isRunning: Boolean
@@ -90,20 +84,6 @@ class Snapclient(private val context: Context) {
         val mode = channelModeOf(channel)
         nativeClient?.setChannelMode(mode)
         Log.d(TAG, "Channel → $channel")
-    }
-
-    /**
-     * Arms or disarms (pass `null`) a wait-free pre-volume PCM tap feeding [ring] directly from
-     * this client's playback stream. Safe to call before or after [start].
-     */
-    fun setPcmTap(ring: ReferencePcmRing?) {
-        pcmTapRing = ring
-        val listener = ring?.let { r ->
-            SnapcastPcmTapListener { pcm, length, sampleRate, bits, channels ->
-                r.write(pcm, length, sampleRate, bits, channels)
-            }
-        }
-        nativeClient?.setPcmTapListener(listener)
     }
 
     /**
@@ -165,11 +145,6 @@ class Snapclient(private val context: Context) {
                     }
                 },
             )
-            pcmTapRing?.let { r ->
-                client.setPcmTapListener { pcm, length, sampleRate, bits, channels ->
-                    r.write(pcm, length, sampleRate, bits, channels)
-                }
-            }
             try {
                 // Before the start, so that the first hello is followed by it; the native client
                 // keeps it and sends it again after every reconnect.
@@ -195,7 +170,6 @@ class Snapclient(private val context: Context) {
             c
         }
         if (client != null) {
-            runCatching { client.setPcmTapListener(null) }
             runCatching { client.stop() }
                 .onFailure { Log.w(TAG, "Snapclient stop error: ${it.message}") }
             Log.d(TAG, "Snapclient stopped")

@@ -1,16 +1,14 @@
 package tech.capullo.audio.snapcast
 
-import tech.capullo.audio.calibration.SyncCalibrator
+/** Id prefix of the silent second snapclient that app builds from before 2026-12-04 start while
+ *  they calibrate from a listening phone: an instrument, not a speaker. No build makes one any
+ *  more; a room may still hold such a phone. */
+const val REFERENCE_TAP_PREFIX = "qctap-"
 
-/**
- * Drops any legacy calibration reference-tap client from a server status.
- *
- * In-process [Snapclient] taps pre-volume PCM directly via [Snapclient.setPcmTap] without
- * registering a second client, so new builds never produce phantom tap entries. This filter
- * remains for mixed-version LANs where an older app still uses a subprocess reference tap.
- */
+/** Drops every [REFERENCE_TAP_PREFIX] client from a server status, and a group that held nothing
+ *  else. */
 fun List<Group>.withoutReferenceTaps(): List<Group> = mapNotNull { group ->
-    val kept = group.clients.filterNot { it.id.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
+    val kept = group.clients.filterNot { it.id.startsWith(REFERENCE_TAP_PREFIX) }
     when {
         kept.isEmpty() -> null
         kept.size == group.clients.size -> group
