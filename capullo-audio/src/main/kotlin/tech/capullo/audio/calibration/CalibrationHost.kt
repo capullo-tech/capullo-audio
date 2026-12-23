@@ -10,31 +10,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tech.capullo.audio.snapcast.REFERENCE_TAP_PREFIX
 import tech.capullo.audio.snapcast.isLocalClientId
 
 /**
- * Everything an app must assemble to offer the mic calibration, assembled once.
+ * Everything an app must assemble to offer the ultrasound calibration, assembled once.
  *
- * **Why this exists.** Every app on this platform shares the same structure and differs only in its
- * audio source, so the ~120 lines of wiring around [SyncCalibrator] are duplicated by construction
- * rather than by accident. The visible symptom: telecloud renders the same control sheet as
- * quantumcast but passes no calibrate callback, so it silently has no calibration — not because
- * anyone decided against it, but because the button is the last one percent of a much larger job.
- * A host that has to be reproduced per app is a host that will not be.
+ * Every app on this platform shares the same structure and differs only in its audio source, so
+ * the wiring around [UltrasoundCalibrator] would otherwise be repeated per app.
  *
  * The app keeps what is genuinely app-shaped: where its journal files live, how it publishes
- * metadata, and which clients its server reports. Everything else — building the
- * calibrator, ordering the client list so this device is the reference, suppressing audio-focus
- * losses for the duration, mirroring state to the UI, logging the program material, undo, and
- * crash recovery — is identical everywhere and lives here.
- *
- * ## Reference PCM
- *
- * The calibration correlates a room recording against the exact PCM being played, and there are two
- * ways to hold that PCM: a BROADCASTER mirrors the buffers going into its [tech.capullo.audio.player.SnapcastPcmSink],
- * and a CLIENT arms the wait-free native PCM tap on its [tech.capullo.audio.snapcast.Snapclient]
- * ([tech.capullo.audio.snapcast.Snapclient.setPcmTap]). [ReferenceSource] is that choice, and it is
- * the app's to make because only the app knows which role it is in.
+ * metadata, and which clients its server reports. Everything else (building the calibrator,
+ * ordering the client list so this device is the reference, suppressing audio-focus losses for
+ * the duration, mirroring state to the UI, logging what played, the alignment memory and crash
+ * recovery) is identical everywhere and lives here.
  */
 class CalibrationHost(
     private val context: Context,
@@ -42,7 +31,7 @@ class CalibrationHost(
      *  rather than throwing. */
     private val control: () -> CalibrationControl?,
     /** The connected clients as the server currently reports them, in any order. */
-    private val connectedClients: () -> List<SyncCalibrator.CalClient>,
+    private val connectedClients: () -> List<CalClient>,
     /**
      * Every client's latency the server knows about, INCLUDING disconnected ones.
      *
@@ -57,9 +46,6 @@ class CalibrationHost(
     /** This device's own snapclient id. The reference speaker is always this device, because its
      *  sink is the one co-located with the microphone. */
     private val localClientId: () -> String,
-    /** Arms a reference PCM source for the ring and returns the disarm action, or null when this
-     *  device has none. See [ReferenceSource]. */
-    private val reference: ReferenceSource,
     /** Broadcasts an OS-volume boost lease. The knob for targets already at full SW gain; null
      *  simply leaves such a target unboostable. */
     private val publishOsBoost: (suspend (Map<String, Int>, Long) -> Unit)? = null,
@@ -67,17 +53,14 @@ class CalibrationHost(
      *  recorder opens, which would stop the local snapclient — the reference speaker — mid
      *  measurement. */
     private val suppressAudioFocusLosses: (Boolean) -> Unit = {},
-    /** A one-line description of what is playing, polled during a run. The correlation is a matched
-     *  filter against the broadcast PCM, so program material is a real variable: sustained or tonal
-     *  music self-correlates and throws ghosts at fixed lags. Without it, run-to-run spread cannot
-     *  be separated into "the room" versus "the song that happened to be playing". */
+    /** A one-line description of what is playing, polled during a run and logged, so that a
+     *  run's record says which music its probes played under. */
     private val nowPlaying: (() -> String)? = null,
     /** Asks the server for fresh status once a run has written its latencies, so the UI stops
      *  showing stale values. */
     private val refreshStatus: (suspend () -> Unit)? = null,
     private val journal: CalibrationJournal? = null,
     private val history: CalibrationHistory? = null,
-    private val volumeUndo: VolumeUndo? = null,
     /** Gets what the host and the calibrator log, as a record that outlives logcat: refusals,
      *  the track that played, every line of the run. See [CalibrationLog]. */
     private val runLog: CalibrationLog? = null,
@@ -93,17 +76,10 @@ class CalibrationHost(
     private val boostCeilingPercent: () -> Int = { UltrasoundCalibrator.DEFAULT_BOOST_CEILING_PERCENT },
 ) {
 
-    /** Arms a reference PCM source, returning the action that disarms it, or null when this device
-     *  cannot produce one. Implementations are trivial; the decision is not, which is why it stays
-     *  with the app. */
-    fun interface ReferenceSource {
-        fun arm(ring: ReferencePcmRing): (() -> Unit)?
-    }
-
-    private val _state = MutableStateFlow<SyncCalibrator.State>(SyncCalibrator.State.Idle)
+    private val _state = MutableStateFlow<CalibrationState>(CalibrationState.Idle)
 
     /** Mirrors the running calibration for the UI. Idle between runs. */
-    val state: StateFlow<SyncCalibrator.State> = _state.asStateFlow()
+    val state: StateFlow<CalibrationState> = _state.asStateFlow()
 
     private var job: Job? = null
 
@@ -153,18 +129,15 @@ class CalibrationHost(
      */
     fun refuse(reason: String) {
         runLog.w(TAG, "calibrate refused: $reason")
-        _state.value = SyncCalibrator.State.Failed(reason)
+        _state.value = CalibrationState.Failed(reason)
     }
 
     /**
-     * Start a calibration in [scope], or publish a [SyncCalibrator.State.Failed] naming the reason
-     * it cannot start.
-     *
-     * With [probes], the mixer of this device's broadcast server, the run is the ultrasound one
-     * ([UltrasoundCalibrator]): each speaker in turn plays probes mixed into the stream. Nothing
-     * follows it: when the microphone finds no probe of this device's own speaker, the run says
-     * so and ends. Without [probes] (this device does not broadcast) it is the run that
-     * correlates the room against the music ([SyncCalibrator]).
+     * Start the ultrasound run ([UltrasoundCalibrator]) in [scope], or publish a
+     * [CalibrationState.Failed] naming the reason it cannot start. [probes] is the mixer of this
+     * device's broadcast server: each speaker in turn plays probes mixed into the stream, so only
+     * the device that broadcasts can run it. Nothing follows the run: when the microphone finds
+     * no probe of this device's own speaker, the run says so and ends.
      *
      * The guards fail LOUDLY on purpose. They run before the calibrator exists, so a silent return
      * produces a run with no log output at all — indistinguishable from a lost intent, and it has
@@ -174,7 +147,7 @@ class CalibrationHost(
      * pass, [state] says so at once, before the run's own first step: so [state] read right after
      * a call that was not ignored (a run or start fresh in progress) is this run's or its refusal.
      */
-    fun start(scope: CoroutineScope, probes: ProbeMixer? = null, askedBy: String? = null) {
+    fun start(scope: CoroutineScope, probes: ProbeMixer, askedBy: String? = null) {
         if (isRunning) {
             runLog.w(TAG, "calibrate ignored: a run is already in progress")
             return
@@ -185,7 +158,7 @@ class CalibrationHost(
         }
         fun fail(reason: String) {
             runLog.w(TAG, "calibrate refused: $reason")
-            _state.value = SyncCalibrator.State.Failed(reason)
+            _state.value = CalibrationState.Failed(reason)
         }
         val ctl = control() ?: return fail("no server control connection")
         val localId = localClientId().takeIf { it.isNotEmpty() }
@@ -198,64 +171,28 @@ class CalibrationHost(
         val ordered = listOf(self) + connected.filter { it.id != self.id }
         if (ordered.size < 2) return fail("need a second connected client to calibrate against")
 
-        var disarm: (() -> Unit)? = null
-        val runState: StateFlow<SyncCalibrator.State>
-        val calibrate: suspend () -> Unit
-        if (probes != null) {
-            val ultrasound = UltrasoundCalibrator(
-                mixer = probes,
-                openCapture = { MicCapture(context).open() },
-                control = ctl,
-                readLatencies = { clientLatencies() },
-                journal = journal,
-                memory = alignment,
-                history = history,
-                publishOsBoost = publishOsBoost,
-                raiseVolumes = raiseVolumes(),
-                boostCeilingPercent = boostCeilingPercent(),
-                runLog = runLog,
-            )
-            runState = ultrasound.state
-            calibrate = { ultrasound.calibrate(ordered) }
-        } else {
-            val music = SyncCalibrator(
-                tapArm = { ring ->
-                    disarm?.invoke()
-                    disarm = if (ring != null) {
-                        // A null here means the app cannot produce reference PCM after all. Say
-                        // so rather than letting the run continue against a ring nothing feeds,
-                        // which surfaces minutes later as "baseline measurement failed" and sends
-                        // the reader looking at the microphone instead of at the missing reference.
-                        reference.arm(ring)
-                            ?: run {
-                                runLog.w(TAG, "no reference source armed — the run will find silence")
-                                null
-                            }
-                    } else {
-                        null
-                    }
-                },
-                mic = MicCapture(context),
-                control = ctl,
-                readLatencies = { clientLatencies() },
-                journal = journal,
-                history = history,
-                volumeUndo = volumeUndo,
-                publishOsBoost = publishOsBoost,
-                runLog = runLog,
-            )
-            runState = music.state
-            calibrate = { music.calibrate(ordered) }
-        }
+        val ultrasound = UltrasoundCalibrator(
+            mixer = probes,
+            openCapture = { MicCapture(context).open() },
+            control = ctl,
+            readLatencies = { clientLatencies() },
+            journal = journal,
+            memory = alignment,
+            history = history,
+            publishOsBoost = publishOsBoost,
+            raiseVolumes = raiseVolumes(),
+            boostCeilingPercent = boostCeilingPercent(),
+            runLog = runLog,
+        )
         stopReason = null
         if (askedBy != null) {
             runLog.i(TAG, "calibrate asked by $askedBy")
-            _state.value = SyncCalibrator.State.Running("asked by $askedBy")
+            _state.value = CalibrationState.Running("asked by $askedBy")
         }
         job = scope.launch {
             // A new calibrator starts Idle, which is not a step of the run: "asked by" stays
             // until the first one.
-            val mirror = launch { runState.collect { if (it != SyncCalibrator.State.Idle) _state.value = it } }
+            val mirror = launch { ultrasound.state.collect { if (it != CalibrationState.Idle) _state.value = it } }
             val trackLog = nowPlaying?.let { now ->
                 launch {
                     var last = ""
@@ -271,21 +208,15 @@ class CalibrationHost(
             }
             suppressAudioFocusLosses(true)
             try {
-                calibrate()
+                ultrasound.calibrate(ordered)
             } finally {
                 // Every way out, a stop included: the app's view of the clients is then the
                 // server's, mutes as the run left them.
                 withContext(NonCancellable) { refreshStatus?.invoke() }
                 suppressAudioFocusLosses(false)
-                // Belt and braces: tapArm(null) already disarmed, but a death between arming and
-                // the calibrator's own finally would otherwise leave a client-side reference tap
-                // connected to the server for the lifetime of the process — and a stray tap is a
-                // phantom client that disables the balance on the NEXT run rather than this one.
-                disarm?.invoke()
-                disarm = null
                 mirror.cancel()
                 trackLog?.cancel()
-                stopReason?.let { _state.value = SyncCalibrator.State.Failed(it) }
+                stopReason?.let { _state.value = CalibrationState.Failed(it) }
                 if (allForgottenDuringRun) alignment?.forgetAll() else forgottenDuringRun.forEach { alignment?.forget(it) }
                 allForgottenDuringRun = false
                 forgottenDuringRun.clear()
@@ -335,29 +266,16 @@ class CalibrationHost(
             refuse("start fresh: no server control connection")
             return false
         }
-        val ids = connectedClients().map { it.id }.filterNot { it.startsWith(SyncCalibrator.REFERENCE_TAP_PREFIX) }
+        val ids = connectedClients().map { it.id }.filterNot { it.startsWith(REFERENCE_TAP_PREFIX) }
         alignment?.forgetAll()
         runLog.i(TAG, "start fresh: every speaker forgotten, latency 0 for ${ids.size} speaker(s)")
-        _state.value = SyncCalibrator.State.Idle
+        _state.value = CalibrationState.Idle
         freshJob = scope.launch {
             // All or none: a half-reset room is worse than either.
             withContext(NonCancellable) { ids.forEach { ctl.sendSetLatency(it, 0) } }
             refreshStatus?.invoke()
         }
         return true
-    }
-
-    /** True when [undoBalance] has volumes to put back. */
-    fun canUndoBalance(): Boolean = volumeUndo?.load() != null
-
-    /** Put back the volumes the last balance overwrote; returns the clients restored. */
-    suspend fun undoBalance(): List<String> {
-        val ctl = control() ?: return emptyList()
-        val previous = volumeUndo?.load() ?: return emptyList()
-        runLog.i(TAG, "undoing balance for ${previous.size} client(s): $previous")
-        previous.forEach { (id, pct) -> ctl.sendSetVolume(id, muted = false, percent = pct) }
-        volumeUndo.clear()
-        return previous.keys.toList()
     }
 
     /**
@@ -368,8 +286,7 @@ class CalibrationHost(
     suspend fun recoverInterrupted(): List<String> {
         val j = journal ?: return emptyList()
         val ctl = control() ?: return emptyList()
-        return SyncCalibrator.recover(
-            j,
+        return j.recover(
             { id, latencyMs -> ctl.sendSetLatency(id, latencyMs) },
             { id, muted, percent -> ctl.sendSetVolume(id, muted, percent) },
             runLog,
@@ -377,7 +294,7 @@ class CalibrationHost(
     }
 
     companion object {
-        private const val TAG = "SyncCalibrator"
+        private const val TAG = "Calibration"
         private const val TRACK_POLL_MS = 5_000L
     }
 }

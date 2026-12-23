@@ -77,10 +77,10 @@ data class LevelReport(
 }
 
 /** The level report a calibration's end state carries, if any. */
-val SyncCalibrator.State.levelReport: LevelReport?
+val CalibrationState.levelReport: LevelReport?
     get() = when (this) {
-        is SyncCalibrator.State.Done -> levels
-        is SyncCalibrator.State.Partly -> levels
-        is SyncCalibrator.State.Failed -> levels
+        is CalibrationState.Done -> levels
+        is CalibrationState.Partly -> levels
+        is CalibrationState.Failed -> levels
         else -> null
     }

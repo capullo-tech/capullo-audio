@@ -26,7 +26,6 @@ class CalibrationHostTest {
         connectedClients = { emptyList() },
         clientLatencies = { emptyMap() },
         localClientId = { "me" },
-        reference = { null },
         alignment = memory,
     )
 

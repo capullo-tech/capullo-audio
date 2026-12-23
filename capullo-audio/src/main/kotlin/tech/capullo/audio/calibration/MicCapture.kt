@@ -7,9 +7,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 
 /**
  * A recording of the room that can be read while it goes on. Sample indexes count from the
@@ -43,28 +40,11 @@ interface CaptureStream {
  * them and from 16-bit otherwise. Float is tried first because the 16-bit captures of the rig
  * peaked at 141 to 455 of 32768, and the Bluetooth speakers' band above 12 kHz sat within 5 dB
  * of the quantisation floor there. Prefers the UNPROCESSED source (no AGC/NS mangling the
- * correlation), falling back to VOICE_RECOGNITION.
- * Caller is responsible for RECORD_AUDIO being granted; [record] and [open] return null if the
- * recorder cannot be opened.
+ * probes), falling back to VOICE_RECOGNITION.
+ * Caller is responsible for RECORD_AUDIO being granted; [open] returns null if the recorder
+ * cannot be opened.
  */
 class MicCapture(private val context: Context) {
-
-    class Capture(val pcm: FloatArray, val firstSampleNanos: Long, val sampleRate: Int)
-
-    /** Records [durationMs] and returns it, or null if the recorder failed. */
-    suspend fun record(durationMs: Int): Capture? = withContext(Dispatchers.IO) {
-        val stream = open() ?: return@withContext null
-        try {
-            val total = (SAMPLE_RATE.toLong() * durationMs / 1000).toInt()
-            while (stream.available() < total) {
-                if (stream.ended) return@withContext null
-                delay(POLL_MS)
-            }
-            Capture(stream.read(0, total), stream.firstSampleNanos, SAMPLE_RATE)
-        } finally {
-            stream.close()
-        }
-    }
 
     /** Starts recording. The caller closes the stream. */
     fun open(): CaptureStream? {
@@ -208,6 +188,5 @@ class MicCapture(private val context: Context) {
         private const val TAG = "MicCapture"
         const val SAMPLE_RATE = 48_000
         private const val BLOCK = SAMPLE_RATE
-        private const val POLL_MS = 20L
     }
 }

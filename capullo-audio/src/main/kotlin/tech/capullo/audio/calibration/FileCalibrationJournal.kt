@@ -7,7 +7,7 @@ import java.io.File
 /**
  * File-backed [CalibrationJournal] in the app's private storage. One
  * `id=latency,percent,muted` line per client; survives process death and reboots, so
- * [tech.capullo.audio.calibration.SyncCalibrator.recover] can undo a run the OS killed
+ * [recover] can undo a run the OS killed
  * mid-flight (restoring both latency and volume). [save] reports failure so the caller can
  * abort rather than mutate un-recoverably; [load]/[clear] swallow-and-log — a read/delete
  * failure must never crash a calibration. A line written before 2026-12-21 may hold a fourth

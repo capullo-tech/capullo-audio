@@ -7,7 +7,7 @@ import android.util.Log
  *
  * logcat is a ring. On the OPPO it held 50 to 70 minutes (2026-09-06), so a run that failed and
  * was looked at later had left nothing: every line of the reported failures was gone, and the run
- * had to be put together from `dumpsys` and file times. [SyncCalibrator] and [CalibrationHost]
+ * had to be put together from `dumpsys` and file times. [UltrasoundCalibrator] and [CalibrationHost]
  * therefore log through [i], [w] and [e], which write to logcat and to this log in one call. A
  * line cannot be in one and not in the other, as long as nobody calls `Log` directly there.
  *

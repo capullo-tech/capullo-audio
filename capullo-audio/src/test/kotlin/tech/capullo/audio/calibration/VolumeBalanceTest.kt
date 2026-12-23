@@ -130,11 +130,9 @@ class VolumeBalanceTest {
 
     @Test
     fun `only the ratio between measured levels reaches the output`() {
-        // The production caller does not pass raw correlation values: SyncCalibrator.reduceLevels
-        // hands over levels NORMALISED so the loudest is 1.0, while these tests pass whatever scale
-        // reads clearly. Both must give the same volumes, or the unit tests are pinning a function
-        // the calibrator never actually calls. The new law divides `target / measuredLevel`, so the
-        // scale cancels - this test is what keeps that true.
+        // A caller may hand over levels NORMALISED so the loudest is 1.0, while these tests pass
+        // whatever scale reads clearly. Both must give the same volumes. The law divides
+        // `target / measuredLevel`, so the scale cancels - this test is what keeps that true.
         val raw = listOf(c("a", 62, 4.7e-2), c("b", 88, 1.1e-2))
         val loudest = raw.maxOf { it.measuredLevel!! }
         val normalised = raw.map { c(it.id, it.gainPercent, it.measuredLevel!! / loudest) }

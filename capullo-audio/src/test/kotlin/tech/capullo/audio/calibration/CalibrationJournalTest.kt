@@ -10,7 +10,7 @@ import java.io.File
 
 /**
  * Pins the crash-recovery contract: an interrupted run leaves originals journaled, and
- * [SyncCalibrator.recover] restores exactly those (latency AND volume) and clears the journal;
+ * [recover] restores exactly those (latency AND volume) and clears the journal;
  * a finished run leaves nothing to recover.
  */
 class CalibrationJournalTest {
@@ -39,8 +39,7 @@ class CalibrationJournalTest {
         )
         val latency = mutableListOf<Pair<String, Int>>()
         val volume = mutableListOf<Triple<String, Boolean, Int>>()
-        val restored = SyncCalibrator.recover(
-            journal,
+        val restored = journal.recover(
             { id, v -> latency += id to v },
             { id, m, p -> volume += Triple(id, m, p) },
         )
@@ -60,7 +59,7 @@ class CalibrationJournalTest {
         // volume snapshot exists to fix.
         val journal = FakeJournal(mapOf("other" to snap(latency = 30, percent = 80, muted = false)))
         val volume = mutableListOf<Triple<String, Boolean, Int>>()
-        SyncCalibrator.recover(journal, { _, _ -> }, { id, m, p -> volume += Triple(id, m, p) })
+        journal.recover({ _, _ -> }, { id, m, p -> volume += Triple(id, m, p) })
         assertEquals(listOf(Triple("other", false, 80)), volume)
     }
 
@@ -73,7 +72,7 @@ class CalibrationJournalTest {
         val journal = FileCalibrationJournal(file)
         val latency = mutableListOf<Pair<String, Int>>()
         val volume = mutableListOf<Triple<String, Boolean, Int>>()
-        val restored = SyncCalibrator.recover(journal, { id, v -> latency += id to v }, { id, m, p -> volume += Triple(id, m, p) })
+        val restored = journal.recover({ id, v -> latency += id to v }, { id, m, p -> volume += Triple(id, m, p) })
 
         assertEquals(setOf("ref", "neo", "guer"), restored.toSet())
         assertEquals(setOf("ref" to 0, "neo" to 10, "guer" to 26), latency.toSet())
@@ -86,8 +85,7 @@ class CalibrationJournalTest {
         val journal = FakeJournal(null)
         val latency = mutableListOf<Pair<String, Int>>()
         val volume = mutableListOf<Triple<String, Boolean, Int>>()
-        val restored = SyncCalibrator.recover(
-            journal,
+        val restored = journal.recover(
             { id, v -> latency += id to v },
             { id, m, p -> volume += Triple(id, m, p) },
         )

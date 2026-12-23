@@ -7,7 +7,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
-import tech.capullo.audio.calibration.ReferencePcmRing
 import tech.capullo.audio.snapcast.Snapserver
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -43,10 +42,6 @@ class SnapcastPcmSink(
     // A released ExoPlayer flushes its sink asynchronously; this prevents stale buffers from
     // being written after close().
     @Volatile private var closed = false
-
-    // Armed by SyncCalibrator for the duration of a calibration run: mirrors everything that
-    // enters the stream (real PCM and keep-alive silence, keeping the timeline gap-free).
-    @Volatile var pcmTap: ReferencePcmRing? = null
 
     private val writeLock = Any()
 
@@ -93,7 +88,6 @@ class SnapcastPcmSink(
                                     val owed = levelOf(srv).silenceOwed(System.nanoTime())
                                     if (owed > 0) {
                                         silenceBuf.clear().limit(owed)
-                                        pcmTap?.write(silenceBuf)
                                         writeDirect(srv, silenceBuf, 0, owed)
                                     }
                                 }
@@ -193,7 +187,6 @@ class SnapcastPcmSink(
         val len = buffer.remaining()
         if (len <= 0) return
         lastRealWriteNs = System.nanoTime()
-        pcmTap?.write(buffer)
         if (buffer.isDirect) {
             val start = buffer.position()
             writeDirect(srv, buffer, start, len)
