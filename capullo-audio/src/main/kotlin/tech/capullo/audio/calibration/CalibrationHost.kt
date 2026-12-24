@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import tech.capullo.audio.snapcast.REFERENCE_TAP_PREFIX
 import tech.capullo.audio.snapcast.isLocalClientId
 
 /**
@@ -266,7 +265,7 @@ class CalibrationHost(
             refuse("start fresh: no server control connection")
             return false
         }
-        val ids = connectedClients().map { it.id }.filterNot { it.startsWith(REFERENCE_TAP_PREFIX) }
+        val ids = connectedClients().map { it.id }
         alignment?.forgetAll()
         runLog.i(TAG, "start fresh: every speaker forgotten, latency 0 for ${ids.size} speaker(s)")
         _state.value = CalibrationState.Idle

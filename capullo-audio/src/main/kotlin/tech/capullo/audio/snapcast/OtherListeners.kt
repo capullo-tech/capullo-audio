@@ -10,7 +10,7 @@ package tech.capullo.audio.snapcast
  * room. So what is unclear counts as a listener: a client at volume 0 that is not muted, and
  * every client when [localId] is empty, because then none can be told to be this phone's.
  *
- * A web player counts. A calibration's reference tap does not: nobody hears it.
+ * A web player counts.
  *
  * [localId] is this phone's snapclient host id; [isLocal] says which client is this phone's.
  */
@@ -18,7 +18,6 @@ fun List<Group>.othersListening(localId: String): Boolean = any { group ->
     !group.muted && group.clients.any { client ->
         client.connected &&
             !client.config.volume.muted &&
-            !client.id.startsWith(REFERENCE_TAP_PREFIX) &&
             !client.isLocal(localId)
     }
 }

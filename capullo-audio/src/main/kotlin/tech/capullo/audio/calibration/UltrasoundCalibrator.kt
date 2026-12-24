@@ -7,7 +7,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import tech.capullo.audio.snapcast.DeviceState
-import tech.capullo.audio.snapcast.REFERENCE_TAP_PREFIX
 import java.util.Locale
 import java.util.TreeMap
 import kotlin.math.abs
@@ -279,8 +278,7 @@ class UltrasoundCalibrator(
      * volume is 0 gets no turn. On every way out, the mutes and the phones' volumes are as before.
      */
     suspend fun calibrate(connectedClients: List<CalClient>): Outcome {
-        val present = connectedClients.filterNot { it.id.startsWith(REFERENCE_TAP_PREFIX) }
-        val reference = present.firstOrNull() ?: return refuse("no connected client")
+        val reference = connectedClients.firstOrNull() ?: return refuse("no connected client")
         if (reference.muted) {
             return refuse(
                 "the reference speaker ${reference.name} is muted: everything is measured " +
@@ -293,8 +291,8 @@ class UltrasoundCalibrator(
                     "is measured against it, so turn it up and run again",
             )
         }
-        val skipped = present.drop(1).filter { it.muted }
-        val (silent, targets) = present.drop(1).filterNot { it.muted }.partition { it.outputVolume == 0 }
+        val skipped = connectedClients.drop(1).filter { it.muted }
+        val (silent, targets) = connectedClients.drop(1).filterNot { it.muted }.partition { it.outputVolume == 0 }
         val note = if (skipped.isEmpty()) "" else "; skipped (muted): " + skipped.joinToString { it.name }
         if (targets.isEmpty()) {
             return refuse(

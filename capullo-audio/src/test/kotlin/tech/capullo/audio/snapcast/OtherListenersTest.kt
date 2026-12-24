@@ -57,12 +57,6 @@ class OtherListenersTest {
         assertTrue(groups.othersListening(me))
     }
 
-    @Test
-    fun `a calibration's reference tap does not listen`() {
-        val tap = testClient(REFERENCE_TAP_PREFIX + "x")
-        assertFalse(listOf(testGroup(testClient(me)), testGroup(tap)).othersListening(me))
-    }
-
     /** Without this phone's id no client can be told to be its own, so each one counts. */
     @Test
     fun `with no id of this phone every connected unmuted client listens`() {
