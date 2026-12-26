@@ -235,6 +235,10 @@ class UltrasoundCalibrator(
         /** Capture index from which the volumes given back are heard. */
         var quietFrom = 0
 
+        /** Capture index from which the last mute of a speaker that is not a phone's own is
+         *  heard ([SLOW_MUTE_MS]); see [setMuted]. */
+        var muteHeardFrom = 0
+
         /** Capture index of stream frame 0, as the clocks have it; exact enough to say where
          *  a lag can be, and the same for every probe, which is all a lag needs. */
         var anchor = 0L
@@ -689,15 +693,15 @@ class UltrasoundCalibrator(
         val start = run.capture.available()
         run.capture.forget(start)
         if (active == null) {
-            for (client in run.clients + run.silent) {
-                if (run.muted[client.id] == true) continue
-                control.sendSetVolume(client.id, muted = true, percent = client.volumePercent)
-                run.muted[client.id] = true
-            }
+            for (client in run.clients + run.silent) setMuted(run, client, mute = true)
         } else {
             solo(run, active.id)
         }
-        val ready = if (active == null) start + run.ms(TURN_SETTLE_MS) else maxOf(start + run.ms(UNMUTE_GRACE_MS), run.quietFrom)
+        val ready = if (active == null) {
+            maxOf(start + run.ms(TURN_SETTLE_MS), run.muteHeardFrom)
+        } else {
+            maxOf(start + run.ms(UNMUTE_GRACE_MS), run.quietFrom)
+        }
         val polled = run.probes.size
         mixer.chirp(maxOf(ready + filter.before - lagFrom - run.anchor, 0L))
         var sound: ProbeMixer.Probe? = null
@@ -937,11 +941,12 @@ class UltrasoundCalibrator(
     ): Heard {
         val turnStart = run.capture.available()
         run.capture.forget(turnStart)
-        // The speaker of the last turn is silent within 0.3 s of its mute; this one is heard
-        // 0.3 to 1.5 s after its unmute (rig, 2026-12-09). Nothing before `settled` is this
-        // speaker for certain, and a probe that is missing before `graced` may only be early.
-        val settled = turnStart + run.ms(TURN_SETTLE_MS)
-        val graced = turnStart + run.ms(if (wasMuted) UNMUTE_GRACE_MS else TURN_SETTLE_MS)
+        // The speaker of the last turn is silent within 0.3 s of its mute when it is a phone's
+        // own, and later when it is not (`muteHeardFrom`); this one is heard 0.3 to 1.5 s after
+        // its unmute (rig, 2026-12-09). Nothing before `settled` is this speaker for certain,
+        // and a probe that is missing before `graced` may only be early.
+        val settled = maxOf(turnStart + run.ms(TURN_SETTLE_MS), run.muteHeardFrom)
+        val graced = if (wasMuted) maxOf(settled, turnStart + run.ms(UNMUTE_GRACE_MS)) else settled
         val limit = run.ms(TURN_MS) + lagUntil - lagFrom
         mixer.play()
         val evidence = Evidence(lock)
@@ -1142,10 +1147,18 @@ class UltrasoundCalibrator(
      *  with null, unmutes all. The mutes go first, so that no speaker is unmuted beside them. */
     private suspend fun solo(run: Run, active: String?) {
         for (client in (run.clients + run.silent).sortedBy { active == null || it.id == active }) {
-            val mute = active != null && client.id != active
-            if (run.muted[client.id] == mute) continue
-            control.sendSetVolume(client.id, muted = mute, percent = client.volumePercent)
-            run.muted[client.id] = mute
+            setMuted(run, client, mute = active != null && client.id != active)
+        }
+    }
+
+    /** Mutes or unmutes [client], unless it is so already. A speaker that is not a phone's own
+     *  sounds on after its mute, and what is listened to next waits for [Run.muteHeardFrom]. */
+    private suspend fun setMuted(run: Run, client: CalClient, mute: Boolean) {
+        if (run.muted[client.id] == mute) return
+        control.sendSetVolume(client.id, muted = mute, percent = client.volumePercent)
+        run.muted[client.id] = mute
+        if (mute && client.outputType != DeviceState.SPEAKER) {
+            run.muteHeardFrom = run.capture.available() + run.ms(SLOW_MUTE_MS)
         }
     }
 
@@ -1289,8 +1302,14 @@ class UltrasoundCalibrator(
         private const val UNSTEADY_COUNT = 8
 
         /** Arrivals in the first part of a turn are ignored: the mute of the last speaker
-         *  takes up to 0.3 s. */
+         *  takes up to 0.3 s when it is a phone's own speaker. */
         private const val TURN_SETTLE_MS = 400
+
+        /** After the mute of any other output, and of a client that reports none, nothing is
+         *  listened to for this long: a Bluetooth speaker sounded for about 0.45 s after its
+         *  mute, and the next speaker's turn took one of its probes for its own (rig,
+         *  2026-12-23, read from the run's log). A margin, not a measurement. */
+        private const val SLOW_MUTE_MS = 1_000
 
         /** An unmute takes up to 1.5 s to be heard: a probe missing before that says nothing. */
         private const val UNMUTE_GRACE_MS = 1_500
