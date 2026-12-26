@@ -55,6 +55,8 @@ class UltrasoundCalibratorTest {
         val reportsVolume: Int? = null,
         /** Where its phone says it plays. */
         val outputType: String? = null,
+        /** How long it sounds on after its mute, in ms. Null: as the room has it. */
+        val muteMs: Int? = null,
     ) {
         var latencyMs = initialLatencyMs
         var muted = initiallyMuted
@@ -203,7 +205,7 @@ class UltrasoundCalibratorTest {
             order += "$clientId ${if (muted) "mute" else "unmute"}"
             val speaker = speaker(clientId)
             speaker.muted = muted
-            val heardAfterMs = if (muted) muteMs else unmuteMs
+            val heardAfterMs = if (muted) speaker.muteMs ?: muteMs else unmuteMs
             speaker.pending += (rendered + heardAfterMs * RATE / 1000) to !muted
         }
 
@@ -353,12 +355,13 @@ class UltrasoundCalibratorTest {
     fun `the slowest mutes of the rig neither lend a speaker the last one's probes nor end its turn early`() = runTest(timeout = 5.minutes) {
         // b and c are 30 ms apart: what b still plays after its mute lies where c is looked for.
         // The short probes follow each other fast enough for two to fall into one unmute.
+        // All are phones' own speakers: a turn ignores its first 400 ms and no more.
         val scene = Scene(
             this,
-            box,
-            Speaker("a", lagMs = 1260.0),
-            Speaker("b", lagMs = 1140.0),
-            Speaker("c", lagMs = 1170.0),
+            Speaker("box", lagMs = 1200.0, outputType = DeviceState.SPEAKER),
+            Speaker("a", lagMs = 1260.0, outputType = DeviceState.SPEAKER),
+            Speaker("b", lagMs = 1140.0, outputType = DeviceState.SPEAKER),
+            Speaker("c", lagMs = 1170.0, outputType = DeviceState.SPEAKER),
             muteMs = 390,
             unmuteMs = 1_450,
         )
@@ -367,6 +370,27 @@ class UltrasoundCalibratorTest {
         val written = listOf("a", "b", "c").map { (scene.verdict(it) as Verdict.Corrected).latencyMs }
         assertEquals(listOf(60, -60, -30), written)
         assertFalse(scene.log.any { "its probes went missing" in it })
+    }
+
+    @Test
+    fun `a speaker that sounds on after its mute does not lend the next one its probes`() = runTest(timeout = 5.minutes) {
+        // b sounds on for 900 ms after its mute, and c is 30 ms from it: in the 400 ms a turn
+        // ignores after a phone's own speaker, c's turn would take b's last probes for its own.
+        for (output in listOf(DeviceState.BLUETOOTH, null)) {
+            val scene = Scene(
+                this,
+                Speaker("box", lagMs = 1200.0, outputType = DeviceState.SPEAKER),
+                Speaker("a", lagMs = 1260.0, outputType = DeviceState.SPEAKER),
+                Speaker("b", lagMs = 1140.0, outputType = output, muteMs = 900),
+                Speaker("c", lagMs = 1170.0, outputType = DeviceState.SPEAKER),
+                muteMs = 390,
+                unmuteMs = 1_450,
+            )
+            assertEquals("b on $output", Outcome.CALIBRATED, scene.run())
+
+            val written = listOf("a", "b", "c").map { (scene.verdict(it) as Verdict.Corrected).latencyMs }
+            assertEquals("b on $output", listOf(60, -60, -30), written)
+        }
     }
 
     @Test
@@ -464,10 +488,11 @@ class UltrasoundCalibratorTest {
 
     @Test
     fun `a speaker that jumps by itself more than its round showed is put back after its verify, and the run is partly done`() = scene(
-        box,
+        // Phones' own speakers: the places below are laid out for turns that ignore 400 ms.
+        Speaker("box", lagMs = 1200.0, outputType = DeviceState.SPEAKER),
         // 3 s at each place, up to 38 ms apart: its round sees 24 ms of it, the verify more.
-        Speaker("htc", lagMs = 1300.0, wanderMs = listOf(0.0, 18.0, -15.0, 9.0, -20.0)),
-        Speaker("late", lagMs = 1160.0),
+        Speaker("htc", lagMs = 1300.0, wanderMs = listOf(0.0, 18.0, -15.0, 9.0, -20.0), outputType = DeviceState.SPEAKER),
+        Speaker("late", lagMs = 1160.0, outputType = DeviceState.SPEAKER),
     ) {
         assertEquals(Outcome.PARTLY, run())
 
